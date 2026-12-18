@@ -47,6 +47,12 @@ DESKTOP_FILE = HOME_DIR / ".local" / "share" / "applications" / "shijuan.desktop
 ICON_DIR = HOME_DIR / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"
 ICON_FILE = ICON_DIR / "shijuan.svg"
 CONFIG_DIR = HOME_DIR / ".config" / "shijuan"
+NIRI_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME_DIR / ".config")) / "niri"
+NIRI_CUSTOM_MAIN = NIRI_DIR / "__custom__.kdl"
+NIRI_WIN_F_KDL = NIRI_DIR / "shijuan-win-f__custom__.kdl"
+NIRI_WIN_F_BIN = INSTALL_DIR / "bin" / "shijuan-win-f"
+NIRI_MARKER_START = "// >>> shijuan-win-f-start"
+NIRI_MARKER_END = "// <<< shijuan-win-f-end"
 
 SELF_PATH = Path(os.environ.get("SHIJUAN_INSTALLER_SELF", sys.argv[0])).resolve()
 PAYLOAD_OFFSET = int(os.environ.get("SHIJUAN_PAYLOAD_OFFSET", "0"))
@@ -73,25 +79,128 @@ def detect_installed() -> dict | None:
 
 
 def safe_stop_running_app() -> None:
-    """仅停止正在运行中的 $HOME/slim-shijuan/ 进程，避免占用文件锁。"""
+    """仅停止正在运行中的 $HOME/slim-shijuan/ 进程，避免占用文件锁或误杀安装壳进程。"""
     target_bin = str(INSTALL_DIR / "bin" / "shijuan")
+    install_prefix = str(INSTALL_DIR) + "/"
+    skip_pids = {os.getpid(), os.getppid()}
+    stopped = False
     try:
-        res = subprocess.run(
-            ["pgrep", "-f", target_bin],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        pids = [int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()]
-        my_pid = os.getpid()
-        for pid in pids:
-            if pid != my_pid:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in skip_pids:
+                continue
+            try:
+                cmdline = (entry / "cmdline").read_bytes().split(b"\0")
+                argv = [arg.decode("utf-8", errors="ignore") for arg in cmdline if arg]
+                exe_target = ""
                 try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
+                    exe_target = os.readlink(entry / "exe")
+                except OSError:
                     pass
-        if pids:
+                is_shijuan_proc = (
+                    (argv and argv[0] == target_bin)
+                    or exe_target.startswith(install_prefix)
+                    or any(a.startswith(install_prefix + "lib/") for a in argv)
+                )
+                if is_shijuan_proc:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped = True
+            except (OSError, ProcessLookupError, PermissionError):
+                continue
+        if stopped:
             time.sleep(0.5)
+    except Exception:
+        pass
+
+
+def _strip_niri_marker_block(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    skipping = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == NIRI_MARKER_START:
+            skipping = True
+            continue
+        if skipping:
+            if stripped == NIRI_MARKER_END:
+                skipping = False
+            continue
+        out.append(line)
+    return "".join(out).rstrip() + ("\n" if out else "")
+
+
+def configure_niri_integration() -> None:
+    """若当前环境使用 Niri，则为拾卷写入独立的 Win+F 三档切换规则并热重载。"""
+    if not NIRI_DIR.is_dir() or not NIRI_WIN_F_BIN.is_file():
+        return
+    try:
+        os.chmod(NIRI_WIN_F_BIN, 0o755)
+        kdl_content = (
+            "// 拾卷 (Shijuan) Win+F 三档窗口切换（半屏 / 全屏 / 模拟手机或平板尺寸）\n"
+            "// 仅对拾卷窗口生效，可在拾卷「设置 → 外观与主题」中随时开启或关闭。\n"
+            "binds {\n"
+            f'    Mod+F {{ spawn "{NIRI_WIN_F_BIN}"; }}\n'
+            "}\n"
+        )
+        NIRI_WIN_F_KDL.write_text(kdl_content, encoding="utf-8")
+
+        existing = NIRI_CUSTOM_MAIN.read_text(encoding="utf-8") if NIRI_CUSTOM_MAIN.is_file() else ""
+        cleaned = _strip_niri_marker_block(existing)
+        block = (
+            f"{NIRI_MARKER_START}\n"
+            'include optional=true "shijuan-win-f__custom__.kdl"\n'
+            f"{NIRI_MARKER_END}\n"
+        )
+        new_text = (cleaned.rstrip() + "\n\n" + block) if cleaned.strip() else block
+        NIRI_CUSTOM_MAIN.write_text(new_text, encoding="utf-8")
+
+        if shutil.which("niri"):
+            subprocess.run(
+                ["niri", "msg", "action", "load-config-file"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    except Exception:
+        pass
+
+
+def remove_niri_integration() -> None:
+    """卸载时清理 Niri 中的拾卷 Win+F 集成配置、运行时状态文件并恢复默认行为。"""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    mode_cache = (
+        Path(runtime_dir) / "shijuan-niri-modes.json"
+        if runtime_dir
+        else Path(f"/tmp/shijuan-niri-modes-{os.getuid()}.json")
+    )
+    try:
+        mode_cache.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    if not NIRI_DIR.is_dir():
+        return
+    try:
+        changed = False
+        if NIRI_WIN_F_KDL.exists():
+            NIRI_WIN_F_KDL.unlink(missing_ok=True)
+            changed = True
+        if NIRI_CUSTOM_MAIN.is_file():
+            existing = NIRI_CUSTOM_MAIN.read_text(encoding="utf-8")
+            if NIRI_MARKER_START in existing:
+                cleaned = _strip_niri_marker_block(existing)
+                NIRI_CUSTOM_MAIN.write_text(cleaned, encoding="utf-8")
+                changed = True
+        if changed and shutil.which("niri"):
+            subprocess.run(
+                ["niri", "msg", "action", "load-config-file"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
     except Exception:
         pass
 
@@ -252,9 +361,10 @@ def run_install(progress_cb) -> None:
         }
         MARKER_FILE.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        progress_cb(0.95, "正在创建命令入口、卸载脚本与桌面快捷方式...")
+        progress_cb(0.95, "正在创建命令入口、卸载脚本与窗口集成...")
         write_launcher_and_desktop()
         write_local_uninstaller()
+        configure_niri_integration()
 
         progress_cb(0.98, "正在刷新桌面应用与图标缓存...")
         refresh_desktop_caches()
@@ -328,7 +438,8 @@ def run_uninstall(progress_cb, remove_user_data: bool = False) -> None:
     else:
         progress_cb(0.83, "主程序目录已不存在，继续清理残留快捷方式...")
 
-    progress_cb(0.88, "正在移除命令入口与桌面快捷方式...")
+    progress_cb(0.88, "正在移除命令入口、桌面快捷方式与窗口集成...")
+    remove_niri_integration()
     if BIN_LAUNCHER.is_file() or BIN_LAUNCHER.is_symlink():
         try:
             content = BIN_LAUNCHER.read_text(encoding="utf-8", errors="ignore")
@@ -606,7 +717,7 @@ def run_gui(mode_override: str | None, auto_start: bool, purge_data: bool) -> in
             info_lines = (
                 [
                     f"安装路径：{INSTALL_DIR}/",
-                    f"清理范围：主程序目录、{BIN_LAUNCHER} 与应用菜单项",
+                    f"清理范围：主程序目录、{BIN_LAUNCHER}、桌面快捷方式与 Niri 窗口配置",
                     f"用户数据：默认保留书架与阅读设置 ({CONFIG_DIR})",
                 ]
                 if self.is_uninstall
@@ -614,6 +725,7 @@ def run_gui(mode_override: str | None, auto_start: bool, purge_data: bool) -> in
                     f"安装目录：{INSTALL_DIR}/",
                     f"快捷入口：{BIN_LAUNCHER} 及桌面应用菜单项",
                     "中文输入：内置 Fcitx / IBus XIM 自动配置支持",
+                    "窗口缩放：集成 Niri Win+F 三档切换（仅对拾卷生效）",
                 ]
             )
             for line in info_lines:

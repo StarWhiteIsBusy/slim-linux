@@ -20,6 +20,11 @@ if [[ ! -x "$DIST_DIR/bin/shijuan" ]]; then
   exit 1
 fi
 
+if [[ -f "$ROOT_DIR/scripts/shijuan-win-f" ]]; then
+  cp "$ROOT_DIR/scripts/shijuan-win-f" "$DIST_DIR/bin/shijuan-win-f"
+  chmod 0755 "$DIST_DIR/bin/shijuan-win-f"
+fi
+
 APP_VERSION="$(sed -n 's/^[[:space:]]*packageVersion[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT_DIR/desktop/build.gradle.kts" | head -n 1)"
 APP_VERSION="${APP_VERSION:-4.18.0}"
 

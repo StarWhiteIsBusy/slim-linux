@@ -88,7 +88,28 @@ if [[ "$MODE" == "uninstall" ]]; then
     exec python3 "$TMP_PY" "${EXEC_ARGS[@]}"
   fi
   echo "网络获取失败，改用本地清理流程..."
-  rm -rf "$INSTALL_DIR" "$HOME/.local/bin/shijuan" "$HOME/.local/share/applications/shijuan.desktop" "$HOME/.local/share/icons/hicolor/scalable/apps/shijuan.svg"
+  rm -rf "$INSTALL_DIR" "$HOME/.local/bin/shijuan" "$HOME/.local/share/applications/shijuan.desktop" "$HOME/.local/share/icons/hicolor/scalable/apps/shijuan.svg" "$HOME/.config/niri/shijuan-win-f__custom__.kdl"
+  if [[ -f "$HOME/.config/niri/__custom__.kdl" ]]; then
+    python3 - <<'PY'
+from pathlib import Path
+p = Path.home() / ".config" / "niri" / "__custom__.kdl"
+lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+out, skip = [], False
+for line in lines:
+    s = line.strip()
+    if s == "// >>> shijuan-win-f-start":
+        skip = True
+        continue
+    if skip:
+        if s == "// <<< shijuan-win-f-end":
+            skip = False
+        continue
+    out.append(line)
+p.write_text("".join(out).rstrip() + ("\n" if out else ""), encoding="utf-8")
+PY
+    command -v niri >/dev/null 2>&1 && niri msg action load-config-file >/dev/null 2>&1 || true
+  fi
+  rm -f "${XDG_RUNTIME_DIR:-/tmp}/shijuan-niri-modes.json" "/tmp/shijuan-niri-modes-$(id -u).json"
   [[ -n "$PURGE_FLAG" ]] && rm -rf "$HOME/.config/shijuan"
   echo "卸载完成。"
   exit 0

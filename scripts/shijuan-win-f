@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+拾卷 (Shijuan) Niri Win+F 三档窗口切换处理器：
+- 仅对拾卷窗口生效（其它窗口保持 Niri 原生 maximize-column 行为）
+- 在拾卷「设置 → 外观与主题 → Win+F 三档窗口切换」开启时循环：
+  半屏 (50%) -> 全屏 (100%) -> 模拟手机 / 平板尺寸 (居中浮动) -> 半屏
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+SHJ_APP_IDS = {"com-storm-shijuan-MainKt", "shijuan"}
+DEFAULT_WIN_F_ENABLED = True
+DEFAULT_SIM_W = 412
+DEFAULT_SIM_H = 915
+
+
+def run_niri(*args: str) -> tuple[int, str]:
+    res = subprocess.run(
+        ["niri", "msg", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode, res.stdout
+
+
+def niri_action(*args: str) -> None:
+    subprocess.run(
+        ["niri", "msg", "action", *args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def get_pref(root: dict, key: str, default):
+    val = root.get(key)
+    if isinstance(val, dict) and "v" in val:
+        return val["v"]
+    if val is not None:
+        return val
+    return default
+
+
+def read_shijuan_prefs() -> tuple[bool, int, int]:
+    cfg_base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    cfg_file = cfg_base / "shijuan" / "shijuan.json"
+    if not cfg_file.is_file():
+        return DEFAULT_WIN_F_ENABLED, DEFAULT_SIM_W, DEFAULT_SIM_H
+    try:
+        root = json.loads(cfg_file.read_text(encoding="utf-8"))
+        enabled = bool(get_pref(root, "desktop_win_f_cycle_enabled", DEFAULT_WIN_F_ENABLED))
+        w = int(get_pref(root, "desktop_sim_width", DEFAULT_SIM_W))
+        h = int(get_pref(root, "desktop_sim_height", DEFAULT_SIM_H))
+        return enabled, max(280, min(2400, w)), max(400, min(1600, h))
+    except Exception:
+        return DEFAULT_WIN_F_ENABLED, DEFAULT_SIM_W, DEFAULT_SIM_H
+
+
+def state_file_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "shijuan-niri-modes.json"
+    return Path(f"/tmp/shijuan-niri-modes-{os.getuid()}.json")
+
+
+def load_last_mode(win_id: str) -> str:
+    p = state_file_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return str(data.get(win_id, ""))
+    except Exception:
+        return ""
+
+
+def save_last_mode(win_id: str, mode: str) -> None:
+    p = state_file_path()
+    try:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        data[win_id] = mode
+        p.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def is_shijuan_window(win: dict) -> bool:
+    app_id = str(win.get("app_id") or "")
+    title = str(win.get("title") or "")
+    return app_id in SHJ_APP_IDS or "拾卷" in title or "Shijuan" in title
+
+
+def main() -> int:
+    apply_sim = "--apply-sim" in sys.argv[1:]
+
+    rc, win_raw = run_niri("-j", "focused-window")
+    if rc != 0 or not win_raw.strip():
+        if not apply_sim:
+            niri_action("maximize-column")
+        return 0
+
+    try:
+        win = json.loads(win_raw)
+    except Exception:
+        if not apply_sim:
+            niri_action("maximize-column")
+        return 0
+
+    if not is_shijuan_window(win):
+        if not apply_sim:
+            niri_action("maximize-column")
+        return 0
+
+    enabled, req_w, req_h = read_shijuan_prefs()
+    if not enabled and not apply_sim:
+        niri_action("maximize-column")
+        return 0
+
+    out_w, out_h = 2560, 1440
+    orc, out_raw = run_niri("-j", "focused-output")
+    if orc == 0 and out_raw.strip():
+        try:
+            logical = json.loads(out_raw).get("logical") or {}
+            out_w = int(logical.get("width") or out_w)
+            out_h = int(logical.get("height") or out_h)
+        except Exception:
+            pass
+
+    sim_w = max(280, min(req_w, max(280, out_w - 24)))
+    sim_h = max(400, min(req_h, max(400, out_h - 40)))
+
+    win_id = str(win.get("id") or "")
+    is_floating = bool(win.get("is_floating", False))
+    win_size = (win.get("layout") or {}).get("window_size") or [0, 0]
+    win_w = int(win_size[0]) if len(win_size) > 0 else 0
+    win_h = int(win_size[1]) if len(win_size) > 1 else 0
+    is_true_fullscreen = (not is_floating) and (win_w >= out_w - 2) and (win_h >= out_h - 2)
+
+    if apply_sim:
+        next_mode = "sim"
+    else:
+        last_mode = load_last_mode(win_id)
+        if is_floating and ((abs(win_w - sim_w) <= 36 and abs(win_h - sim_h) <= 36) or last_mode == "sim"):
+            next_mode = "half"
+        elif (not is_floating) and (win_w >= out_w * 0.85 or is_true_fullscreen):
+            next_mode = "sim"
+        else:
+            next_mode = "full"
+
+    if is_true_fullscreen and next_mode != "full":
+        niri_action("fullscreen-window")
+
+    if next_mode == "half":
+        if is_floating:
+            niri_action("move-window-to-tiling")
+        niri_action("reset-window-height")
+        niri_action("set-column-width", "50%")
+    elif next_mode == "full":
+        if is_floating:
+            niri_action("move-window-to-tiling")
+        niri_action("reset-window-height")
+        niri_action("set-column-width", "100%")
+    else:
+        niri_action("move-window-to-floating")
+        niri_action("set-window-width", str(sim_w))
+        niri_action("set-window-height", str(sim_h))
+        niri_action("center-window")
+
+    if win_id:
+        save_last_mode(win_id, next_mode)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

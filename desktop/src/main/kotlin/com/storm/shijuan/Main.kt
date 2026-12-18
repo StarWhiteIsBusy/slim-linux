@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.DesktopConfiguration
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.storm.shijuan.data.*
@@ -63,6 +65,43 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.awt.Dimension
 import java.awt.GraphicsEnvironment
+
+private fun isNiriSession(): Boolean {
+    if (!System.getenv("NIRI_SOCKET").isNullOrBlank()) return true
+    return System.getenv("XDG_CURRENT_DESKTOP")?.lowercase()?.contains("niri") == true
+}
+
+private fun applyNiriSimulatedSize(targetW: Int, targetH: Int) {
+    Thread {
+        runCatching {
+            val winOut = ProcessBuilder("niri", "msg", "-j", "focused-window")
+                .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
+            val winJson = org.json.JSONObject(winOut)
+            val appId = winJson.optString("app_id", "")
+            val title = winJson.optString("title", "")
+            if (appId !in setOf("com-storm-shijuan-MainKt", "shijuan") && !title.contains("拾卷")) {
+                return@runCatching
+            }
+            val outText = ProcessBuilder("niri", "msg", "-j", "focused-output")
+                .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
+            val logical = org.json.JSONObject(outText).optJSONObject("logical")
+            val outW = logical?.optInt("width", 2560) ?: 2560
+            val outH = logical?.optInt("height", 1440) ?: 1440
+            val w = targetW.coerceIn(DesktopUiConfig.MIN_SIM_WIDTH, (outW - 24).coerceAtLeast(DesktopUiConfig.MIN_SIM_WIDTH))
+            val h = targetH.coerceIn(DesktopUiConfig.MIN_SIM_HEIGHT, (outH - 40).coerceAtLeast(DesktopUiConfig.MIN_SIM_HEIGHT))
+            val winLayout = winJson.optJSONObject("layout")?.optJSONArray("window_size")
+            val curW = winLayout?.optInt(0, 0) ?: 0
+            val curH = winLayout?.optInt(1, 0) ?: 0
+            if (curW >= outW - 2 && curH >= outH - 2) {
+                ProcessBuilder("niri", "msg", "action", "fullscreen-window").start().waitFor()
+            }
+            ProcessBuilder("niri", "msg", "action", "move-window-to-floating").start().waitFor()
+            ProcessBuilder("niri", "msg", "action", "set-window-width", w.toString()).start().waitFor()
+            ProcessBuilder("niri", "msg", "action", "set-window-height", h.toString()).start().waitFor()
+            ProcessBuilder("niri", "msg", "action", "center-window").start().waitFor()
+        }
+    }.start()
+}
 
 private fun isWaylandOrTilingSession(): Boolean {
     if (!System.getenv("WAYLAND_DISPLAY").isNullOrBlank()) return true
@@ -129,6 +168,38 @@ fun main() {
         }
         val windowState = rememberWindowState(size = computeInitialWindowSize())
         val useUndecorated = remember { isWaylandOrTilingSession() }
+        val inNiri = remember { isNiriSession() }
+        var floatingCycleStep by remember { mutableIntStateOf(0) } // 0=half, 1=full, 2=sim
+
+        val applySimulatedMode = remember(windowState, inNiri) {
+            {
+                val w = DesktopUiConfig.simWidth
+                val h = DesktopUiConfig.simHeight
+                if (inNiri) {
+                    applyNiriSimulatedSize(w, h)
+                } else {
+                    val bounds = runCatching {
+                        GraphicsEnvironment.getLocalGraphicsEnvironment()
+                            .defaultScreenDevice.defaultConfiguration.bounds
+                    }.getOrNull()
+                    val cw = if (bounds != null) w.coerceAtMost((bounds.width - 24).coerceAtLeast(DesktopUiConfig.MIN_SIM_WIDTH)) else w
+                    val ch = if (bounds != null) h.coerceAtMost((bounds.height - 48).coerceAtLeast(DesktopUiConfig.MIN_SIM_HEIGHT)) else h
+                    windowState.placement = WindowPlacement.Floating
+                    windowState.size = DpSize(cw.dp, ch.dp)
+                    windowState.position = WindowPosition.Aligned(Alignment.Center)
+                    floatingCycleStep = 2
+                }
+            }
+        }
+
+        DisposableEffect(applySimulatedMode) {
+            DesktopUiConfig.onApplySimWindowMode = applySimulatedMode
+            onDispose {
+                if (DesktopUiConfig.onApplySimWindowMode === applySimulatedMode) {
+                    DesktopUiConfig.onApplySimWindowMode = null
+                }
+            }
+        }
 
         Window(
             onCloseRequest = ::exitApplication,
@@ -148,6 +219,28 @@ fun main() {
                         }
                         ev.isCtrlPressed && (ev.key == Key.Zero || ev.key == Key.NumPad0) -> {
                             DesktopUiConfig.resetUiScale()
+                            true
+                        }
+                        !inNiri && ev.isMetaPressed && ev.key == Key.F && DesktopUiConfig.winFCycleEnabled -> {
+                            val next = (floatingCycleStep + 1) % 3
+                            floatingCycleStep = next
+                            val bounds = runCatching {
+                                GraphicsEnvironment.getLocalGraphicsEnvironment()
+                                    .defaultScreenDevice.defaultConfiguration.bounds
+                            }.getOrNull()
+                            when (next) {
+                                0 -> {
+                                    windowState.placement = WindowPlacement.Floating
+                                    val hw = ((bounds?.width ?: 1280) * 0.5f).toInt().coerceAtLeast(360)
+                                    val hh = ((bounds?.height ?: 820) * 0.92f).toInt().coerceAtLeast(480)
+                                    windowState.size = DpSize(hw.dp, hh.dp)
+                                    windowState.position = WindowPosition.Aligned(Alignment.Center)
+                                }
+                                1 -> {
+                                    windowState.placement = WindowPlacement.Maximized
+                                }
+                                else -> applySimulatedMode()
+                            }
                             true
                         }
                         ev.key == Key.Escape -> DesktopBackDispatcher.dispatch()
@@ -183,8 +276,8 @@ fun main() {
                     if (!autoNarrow) {
                         1.0f
                     } else {
-                        val wScale = if (rawW < 450f) (rawW / 450f).coerceAtLeast(0.72f) else 1.0f
-                        val hScale = if (rawH < 560f) (rawH / 560f).coerceAtLeast(0.74f) else 1.0f
+                        val wScale = if (rawW < 450f) (rawW / 450f).coerceAtLeast(0.62f) else 1.0f
+                        val hScale = if (rawH < 560f) (rawH / 560f).coerceAtLeast(0.68f) else 1.0f
                         minOf(wScale, hScale)
                     }
                 }
@@ -461,8 +554,14 @@ fun ShijuanApp(store: Store) {
                     if (isMiuixStyle) top.yukonga.miuix.kmp.anim.DecelerateEasing(1.5f)
                     else CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
                 }
+                val screenWidthDp = LocalConfiguration.current.screenWidthDp
                 val contentMaxWidth by animateDpAsState(
-                    targetValue = if (route is Route.ComicRead) 2400.dp else 900.dp,
+                    targetValue = when {
+                        route is Route.ComicRead -> 2400.dp
+                        route is Route.Reader -> 960.dp
+                        screenWidthDp <= 1320 -> 1320.dp
+                        else -> 1040.dp
+                    },
                     animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
                     label = "contentMaxWidth",
                 )

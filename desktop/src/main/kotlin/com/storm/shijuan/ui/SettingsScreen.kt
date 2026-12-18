@@ -453,6 +453,202 @@ fun SettingsScreen(
                         }
                     }
                 }
+                var showSimDeviceDialog by remember { mutableStateOf(false) }
+                MiuixDivider(hasIcon = true)
+                MiuixSwitchPreference(
+                    title = "Win+F 三档窗口切换",
+                    subtitle = "仅对拾卷生效：半屏 / 全屏 / 模拟手机或平板尺寸",
+                    icon = Icons.Rounded.Devices,
+                    checked = DesktopUiConfig.winFCycleEnabled,
+                    onCheckedChange = { DesktopUiConfig.setWinFCycleEnabled(it) },
+                )
+                AnimatedVisibility(
+                    visible = DesktopUiConfig.winFCycleEnabled,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut(),
+                ) {
+                    Column(Modifier.fillMaxWidth()) {
+                        MiuixDivider(hasIcon = true)
+                        MiuixPreferenceItem(
+                            title = "模拟设备尺寸",
+                            subtitle = "当前：${DesktopUiConfig.simSizeDisplayText()}",
+                            icon = if (DesktopUiConfig.simWidth >= 600) Icons.Rounded.TabletMac else Icons.Rounded.Smartphone,
+                            onClick = { showSimDeviceDialog = true },
+                        )
+                    }
+                }
+                if (showSimDeviceDialog) {
+                    var selectedPresetId by remember { mutableStateOf(DesktopUiConfig.simPreset) }
+                    var widthInput by remember { mutableStateOf(DesktopUiConfig.simWidth.toString()) }
+                    var heightInput by remember { mutableStateOf(DesktopUiConfig.simHeight.toString()) }
+                    val parsedW = widthInput.trim().toIntOrNull()
+                    val parsedH = heightInput.trim().toIntOrNull()
+                    val isSizeValid = parsedW != null && parsedH != null &&
+                        parsedW in DesktopUiConfig.MIN_SIM_WIDTH..DesktopUiConfig.MAX_SIM_WIDTH &&
+                        parsedH in DesktopUiConfig.MIN_SIM_HEIGHT..DesktopUiConfig.MAX_SIM_HEIGHT
+
+                    val commitSimSize: () -> Boolean = {
+                        val w = parsedW
+                        val h = parsedH
+                        if (w != null && h != null && isSizeValid) {
+                            val preset = DesktopUiConfig.SIM_DEVICE_PRESETS.firstOrNull {
+                                it.id == selectedPresetId && it.width == w && it.height == h
+                            }
+                            if (preset != null) {
+                                DesktopUiConfig.selectSimPreset(preset)
+                            } else {
+                                DesktopUiConfig.setCustomSimSize(w, h)
+                            }
+                            showSimDeviceDialog = false
+                            true
+                        } else {
+                            false
+                        }
+                    }
+
+                    AlertDialog(
+                        onDismissRequest = { showSimDeviceDialog = false },
+                        title = { Text("模拟手机 / 平板尺寸", fontWeight = FontWeight.Bold) },
+                        text = {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    "内部界面与排版会自动随所选尺寸重排与缩放；超出当前屏幕时将自动限幅。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                listOf("手机", "平板").forEach { cat ->
+                                    Text(
+                                        "${cat}尺寸预设",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp),
+                                    )
+                                    DesktopUiConfig.SIM_DEVICE_PRESETS.filter { it.category == cat }.forEach { preset ->
+                                        val isSelected = selectedPresetId == preset.id
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    selectedPresetId = preset.id
+                                                    widthInput = preset.width.toString()
+                                                    heightInput = preset.height.toString()
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            RadioButton(selected = isSelected, onClick = null)
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                preset.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(
+                                                "${preset.width} × ${preset.height}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "自定义任意尺寸",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            val oldW = widthInput
+                                            widthInput = heightInput
+                                            heightInput = oldW
+                                            selectedPresetId = DesktopUiConfig.CUSTOM_PRESET_ID
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("横竖互换", fontSize = 12.sp)
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedTextField(
+                                        value = widthInput,
+                                        onValueChange = { v ->
+                                            widthInput = v.filter { it.isDigit() }.take(4)
+                                            selectedPresetId = DesktopUiConfig.CUSTOM_PRESET_ID
+                                        },
+                                        label = { Text("宽 (dp)") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text("×", style = MaterialTheme.typography.titleMedium)
+                                    OutlinedTextField(
+                                        value = heightInput,
+                                        onValueChange = { v ->
+                                            heightInput = v.filter { it.isDigit() }.take(4)
+                                            selectedPresetId = DesktopUiConfig.CUSTOM_PRESET_ID
+                                        },
+                                        label = { Text("高 (dp)") },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                Text(
+                                    "允许范围：宽 ${DesktopUiConfig.MIN_SIM_WIDTH}–${DesktopUiConfig.MAX_SIM_WIDTH}，高 ${DesktopUiConfig.MIN_SIM_HEIGHT}–${DesktopUiConfig.MAX_SIM_HEIGHT}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isSizeValid) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    enabled = isSizeValid,
+                                    onClick = { commitSimSize() },
+                                ) {
+                                    Text("保存")
+                                }
+                                TextButton(
+                                    enabled = isSizeValid,
+                                    onClick = {
+                                        if (commitSimSize()) {
+                                            DesktopUiConfig.onApplySimWindowMode?.invoke()
+                                        }
+                                    },
+                                ) {
+                                    Text("保存并应用")
+                                }
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showSimDeviceDialog = false }) {
+                                Text("取消")
+                            }
+                        },
+                    )
+                }
             }
 
             // ── 书源管理 ──
