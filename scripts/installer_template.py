@@ -18,12 +18,26 @@ import threading
 import time
 from pathlib import Path
 
+def _parse_int(raw: str, default: int = 0) -> int:
+    return int(raw) if raw.isdigit() else default
+
+
 APP_NAME = "拾卷"
 APP_EN_NAME = "Shijuan"
-APP_VERSION = "__APP_VERSION__"
-PAYLOAD_BYTES = int("__PAYLOAD_BYTES__")
-PAYLOAD_FILES = int("__PAYLOAD_FILES__")
-SHJ_SVG_B64 = "__SHJ_SVG_B64__"
+_RAW_VERSION = "__APP_VERSION__"
+APP_VERSION = "4.18.0" if _RAW_VERSION.startswith("__") else _RAW_VERSION
+PAYLOAD_BYTES = _parse_int("__PAYLOAD_BYTES__", 0)
+PAYLOAD_FILES = _parse_int("__PAYLOAD_FILES__", 0)
+_RAW_SVG_B64 = "__SHJ_SVG_B64__"
+_FALLBACK_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="256" height="256">'
+    b'<rect x="0" y="0" width="108" height="108" rx="22" fill="#F2E4CF"/>'
+    b'<path d="M30,26h30c5,0 9,4 9,9v47c0,-4 -4,-7 -9,-7h-30z" fill="#8C5A2B"/>'
+    b'<path d="M78,26h-9c5,0 9,4 9,9v47c0,-4 -4,-7 -9,-7h9z" fill="#B9834A"/>'
+    b'<path d="M78,26v56h-9v-56z" fill="#8C5A2B"/>'
+    b'<path d="M36,36h18v3h-18zM36,45h18v3h-18zM36,54h14v3h-14z" fill="#FBF7F0"/>'
+    b'</svg>'
+)
 
 HOME_DIR = Path.home()
 INSTALL_DIR = HOME_DIR / "slim-shijuan"
@@ -39,7 +53,9 @@ PAYLOAD_OFFSET = int(os.environ.get("SHIJUAN_PAYLOAD_OFFSET", "0"))
 
 
 def get_svg_bytes() -> bytes:
-    return base64.b64decode(SHJ_SVG_B64)
+    if _RAW_SVG_B64.startswith("__"):
+        return _FALLBACK_SVG
+    return base64.b64decode(_RAW_SVG_B64)
 
 
 def detect_installed() -> dict | None:
@@ -131,6 +147,31 @@ def write_launcher_and_desktop() -> None:
     os.chmod(DESKTOP_FILE, 0o755)
 
 
+def write_local_uninstaller() -> None:
+    """在 $HOME/slim-shijuan/ 内写入轻量独立卸载脚本，卸载时无需重新下载大包。"""
+    py_offset_str = os.environ.get("SHIJUAN_PY_OFFSET", "")
+    py_size_str = os.environ.get("SHIJUAN_PY_SIZE", "")
+    if py_offset_str.isdigit() and py_size_str.isdigit() and int(py_size_str) > 0:
+        with open(SELF_PATH, "rb") as f:
+            f.seek(int(py_offset_str))
+            py_bytes = f.read(int(py_size_str))
+    elif SELF_PATH.suffix == ".py" and SELF_PATH.is_file():
+        py_bytes = SELF_PATH.read_bytes()
+    else:
+        return
+
+    uninst_py = INSTALL_DIR / "uninstall.py"
+    uninst_sh = INSTALL_DIR / "uninstall"
+    uninst_py.write_bytes(py_bytes)
+    os.chmod(uninst_py, 0o755)
+    uninst_sh.write_text(
+        "#!/usr/bin/env bash\n"
+        f"exec python3 \"{uninst_py}\" --uninstall \"$@\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(uninst_sh, 0o755)
+
+
 def run_install(progress_cb) -> None:
     """执行安装流程，progress_cb(fraction: float, message: str)。"""
     if PAYLOAD_OFFSET <= 0 or PAYLOAD_BYTES <= 0:
@@ -211,8 +252,9 @@ def run_install(progress_cb) -> None:
         }
         MARKER_FILE.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        progress_cb(0.95, "正在创建命令入口与桌面快捷方式...")
+        progress_cb(0.95, "正在创建命令入口、卸载脚本与桌面快捷方式...")
         write_launcher_and_desktop()
+        write_local_uninstaller()
 
         progress_cb(0.98, "正在刷新桌面应用与图标缓存...")
         refresh_desktop_caches()

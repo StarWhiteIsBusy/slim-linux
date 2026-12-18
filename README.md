@@ -4,43 +4,55 @@
 
 ---
 
-## 一键下载与安装 / 卸载
+## 一键安装与卸载（单条命令）
 
-### 1. 下载安装程序（`curl -fsSL`）
+安装与卸载均已集成进同一条命令，下载与安装自动连贯完成（无需先手动下载再赋权运行），内置 **实时下载/安装进度条**，默认安装目录为 **`~/slim-shijuan/`**。
 
-安装程序默认打开 **GTK3 图形进度条界面**；若在无图形界面的终端环境或附加 `--cli` 参数运行，则自动切换为 **终端进度条模式（TUI/CLI）**：
+> 界面说明：在桌面环境（Wayland / X11）下默认打开 **GTK3 图形进度条界面**；若处于无桌面环境的纯终端或附加 `--cli` 参数，则自动切换为 **终端进度条模式（TUI/CLI）**。
+
+### 一键安装
+
+国内网络环境推荐（通过 `gh-proxy.org` 加速拉取引导脚本并自动择优下载安装包）：
 
 ```bash
-curl -fsSL -o shijuan-linux-installer.run \
-  https://github.com/StarWhiteIsBusy/slim-linux/releases/download/desktop-linux/shijuan-linux-installer.run
+curl -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/StarWhiteIsBusy/slim-linux/main/scripts/shijuan.sh | bash
+```
+
+GitHub 官方直连地址：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/StarWhiteIsBusy/slim-linux/main/scripts/shijuan.sh | bash
+```
+
+- 安装完成后会自动写入：
+  - 主程序目录：`~/slim-shijuan/`
+  - 命令启动脚本：`~/.local/bin/shijuan`（内置 Fcitx5 / IBus 中文输入法环境变量适配）
+  - 桌面快捷方式与图标：`~/.local/share/applications/shijuan.desktop`
+
+### 一键卸载
+
+**无需重新下载大包**，任选以下任意一种方式即可直接弹出带进度条的卸载流程（默认保留 `~/.config/shijuan` 中的个人书架与阅读设置）：
+
+```bash
+# 方式一：直接执行同一条一键命令（检测到已安装会立即切换为卸载）
+curl -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/StarWhiteIsBusy/slim-linux/main/scripts/shijuan.sh | bash -s -- --uninstall
+
+# 方式二：直接运行本地内置卸载入口
+~/slim-shijuan/uninstall
+
+# 方式三：终端静默彻底卸载（同时清空 ~/.config/shijuan 用户书架与配置）
+~/slim-shijuan/uninstall --cli --yes --purge
+```
+
+### 离线安装包（可选）
+
+如果希望保存单文件离线安装包重复使用（首次打开为**安装**，安装后再次打开同一文件自动切换为**卸载**）：
+
+```bash
+curl -fL --progress-bar -o shijuan-linux-installer.run \
+  https://gh-proxy.org/https://github.com/StarWhiteIsBusy/slim-linux/releases/download/desktop-linux/shijuan-linux-installer.run
 chmod +x shijuan-linux-installer.run
-```
-
-### 2. 安装指令
-
-默认安装目录为 **`~/slim-shijuan/`**，并自动配置 `~/.local/bin/shijuan` 启动脚本（内置 Fcitx5 / IBus 中文输入法环境变量适配）、应用图标与桌面快捷方式：
-
-```bash
-# 图形界面安装（默认，带实时进度条）
 ./shijuan-linux-installer.run
-
-# 终端进度条静默安装（无图形环境推荐）
-./shijuan-linux-installer.run --cli --yes
-```
-
-### 3. 卸载指令
-
-安装完成后，**再次打开同一个 `shijuan-linux-installer.run`** 会自动检测到 `~/slim-shijuan/` 并切换为 **卸载界面**（带进度条，默认保留 `~/.config/shijuan` 中的个人书架与阅读设置）：
-
-```bash
-# 再次运行同一程序即进入图形卸载模式
-./shijuan-linux-installer.run
-
-# 命令行卸载（保留 ~/.config/shijuan 用户书架与配置）
-./shijuan-linux-installer.run --uninstall --cli --yes
-
-# 命令行彻底卸载（同时清空 ~/.config/shijuan 用户数据）
-./shijuan-linux-installer.run --uninstall --purge --cli --yes
 ```
 
 ---
@@ -81,6 +93,9 @@ chmod +x shijuan-linux-installer.run
 │       │   └── com/storm/shijuan/ # 桌面端入口、界面/字体缩放、自适应布局与设置页
 │       ├── shared/kotlin/         # 从 Android 端抽离并独立维护的共享书源/数据/UI 逻辑
 │       └── shared/resources/      # 内置索引等静态资源
-├── scripts/                       # Linux 自解压安装/卸载程序构建脚本与 GTK3/CLI 模板
+├── scripts/
+│   ├── shijuan.sh                 # 一键下载/安装/卸载引导脚本（自动择优测速与故障转移）
+│   ├── installer_template.py      # GTK3 图形 & 终端双模式安装/卸载进度条程序
+│   └── build-linux-installer.sh   # 单文件自解压安装包构建脚本
 └── .github/workflows/             # GitHub Actions 自动构建与发布工作流
 ```
