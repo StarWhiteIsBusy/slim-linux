@@ -1,0 +1,1214 @@
+package com.storm.shijuan.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** 本地存储：书架、进度、设置、搜索历史、书源开关 */
+class Store(val context: Context) {
+
+    private val sp: SharedPreferences =
+        context.getSharedPreferences("shijuan", Context.MODE_PRIVATE)
+
+    init {
+        NovelContentCache.init(context)
+        Wenku8LocalIndex.init(context)
+        Wenku8Direct.init(context, this)
+        Fanqie.init(context)
+        ComicRepo.jmSource.init(this)
+        applyEffectiveProxy()
+        CoroutineScope(Dispatchers.IO).launch {
+            cleanupLegacyProgressKeys()
+        }
+    }
+
+    /** 全局书架/阅读记忆版本号：任何变更自动自增，驱动 UI 毫秒级响应 */
+    var shelfTick by mutableIntStateOf(0)
+        private set
+    /** 漫画记忆的版本号：改动后让界面自动刷新 */
+    var comicTick by mutableIntStateOf(0)
+        private set
+
+    fun notifyShelfChanged() {
+        shelfTick++
+        comicTick++
+    }
+
+    // ── 书架 ──
+    fun shelf(): List<ShelfItem> = ShelfItem.listFrom(sp.getString("shelf", null))
+
+    fun saveShelf(items: List<ShelfItem>) {
+        sp.edit().putString("shelf", ShelfItem.listToJson(items)).apply()
+        notifyShelfChanged()
+    }
+
+    fun inShelf(book: Book): Boolean =
+        shelf().any { it.book.url == book.url && it.book.sourceId == book.sourceId }
+
+    fun addToShelf(book: Book): List<ShelfItem> {
+        val list = shelf().toMutableList()
+        if (list.none { it.book.url == book.url && it.book.sourceId == book.sourceId }) {
+            list.add(0, ShelfItem(book = book, addedAt = System.currentTimeMillis()))
+            saveShelf(list)
+        }
+        return list
+    }
+
+    fun removeFromShelf(bookUrl: String, sourceId: String): List<ShelfItem> {
+        val list = shelf().filterNot { it.book.url == bookUrl && it.book.sourceId == sourceId }
+        saveShelf(list)
+        return list
+    }
+
+    fun updateProgress(
+        book: Book, chapterIndex: Int, chapterName: String,
+        progress: Float, pageIndex: Int = 0, total: Int,
+    ): List<ShelfItem> {
+        // 不管在不在书架，先把阅读记忆存下来
+        putRecord(book, chapterIndex, chapterName, progress, pageIndex, total)
+        saveBookPage(book.url, chapterIndex, pageIndex)
+        val list = shelf().toMutableList()
+        val idx = list.indexOfFirst { it.book.url == book.url && it.book.sourceId == book.sourceId }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(
+                chapterIndex = chapterIndex,
+                chapterName = chapterName,
+                progress = progress,
+                pageIndex = pageIndex,
+                lastReadAt = System.currentTimeMillis(),
+                totalChapters = if (total > 0) total else list[idx].totalChapters,
+                book = if (list[idx].book.cover.isBlank() && book.cover.isNotBlank()) book else list[idx].book,
+            )
+            saveShelf(list)
+        }
+        return list
+    }
+
+    // ── 阅读记忆（小说） ──
+    fun records(): List<ReadingRecord> = ReadingRecord.listFrom(sp.getString("records", null))
+
+    fun recordOf(book: Book): ReadingRecord? =
+        records().firstOrNull { it.book.url == book.url && it.book.sourceId == book.sourceId }
+
+    fun putRecord(
+        book: Book, chapterIndex: Int, chapterName: String,
+        progress: Float, pageIndex: Int = 0, total: Int,
+    ) {
+        val list = records().toMutableList()
+        val idx = list.indexOfFirst { it.book.url == book.url && it.book.sourceId == book.sourceId }
+        val old = if (idx >= 0) list[idx] else null
+        val rec = ReadingRecord(
+            book = if (old != null && old.book.cover.isNotBlank()) old.book else book,
+            chapterIndex = chapterIndex,
+            chapterName = chapterName,
+            progress = progress,
+            pageIndex = pageIndex,
+            total = if (total > 0) total else old?.total ?: 0,
+            lastReadAt = System.currentTimeMillis(),
+        )
+        if (idx >= 0) list[idx] = rec else list.add(0, rec)
+        val sorted = list.sortedByDescending { it.lastReadAt }.take(60)
+        sp.edit().putString("records", ReadingRecord.listToJson(sorted)).apply()
+        notifyShelfChanged()
+    }
+
+    data class BookProgress(
+        val chapterIndex: Int = 0,
+        val page: Int = 0,
+        val scrollY: Int = 0,
+    )
+
+    private val progressCache = ConcurrentHashMap<String, BookProgress>()
+    private val chapterProgressCache = ConcurrentHashMap<String, LinkedHashMap<Int, Pair<Int, Int>>>()
+    private val comicChapterPageCache = ConcurrentHashMap<String, LinkedHashMap<Int, Int>>()
+
+    private fun parseChapterHistory(historyPart: String): LinkedHashMap<Int, Pair<Int, Int>> {
+        val map = LinkedHashMap<Int, Pair<Int, Int>>()
+        if (historyPart.isBlank()) return map
+        for (entry in historyPart.split(';')) {
+            val kv = entry.split(':')
+            if (kv.size >= 3) {
+                val ch = kv[0].toIntOrNull() ?: continue
+                val p = kv[1].toIntOrNull() ?: 0
+                val s = kv[2].toIntOrNull() ?: 0
+                map[ch] = p to s
+            }
+        }
+        return map
+    }
+
+    private fun serializeChapterHistory(map: LinkedHashMap<Int, Pair<Int, Int>>): String {
+        if (map.isEmpty()) return ""
+        return map.entries.joinToString(";") { (ch, ps) -> "$ch:${ps.first}:${ps.second}" }
+    }
+
+    private fun updateChapterHistory(bookUrl: String, chapterIndex: Int, page: Int?, scrollY: Int?) {
+        val map = chapterProgressCache.getOrPut(bookUrl) { LinkedHashMap() }
+        val prev = map.remove(chapterIndex) ?: (0 to 0)
+        map[chapterIndex] = (page ?: prev.first) to (scrollY ?: prev.second)
+        while (map.size > 20) {
+            val eldestKey = map.keys.firstOrNull() ?: break
+            map.remove(eldestKey)
+        }
+    }
+
+    /**
+     * 基于 SHA-256 生成每本书专属的唯一 SP 键，彻底避免 hashCode() 碰撞导致两本书同章进度串书
+     */
+    private fun bookProgressKey(bookUrl: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest(bookUrl.toByteArray(Charsets.UTF_8))
+        return "bp_" + bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * 读取整本小说的阅读进度（每本书只存一条，只记录当前章的页码与滚动偏移）
+     */
+    @Synchronized
+    fun loadBookProgress(bookUrl: String): BookProgress {
+        if (bookUrl.isBlank()) return BookProgress()
+        progressCache[bookUrl]?.let { return it }
+
+        val raw = sp.getString(bookProgressKey(bookUrl), null)
+        if (!raw.isNullOrBlank()) {
+            val mainPart = raw.substringBefore('|')
+            val historyPart = raw.substringAfter('|', "")
+            if (historyPart.isNotBlank() && !chapterProgressCache.containsKey(bookUrl)) {
+                chapterProgressCache[bookUrl] = parseChapterHistory(historyPart)
+            }
+            val parts = mainPart.split(',')
+            if (parts.size >= 3) {
+                val ch = parts[0].toIntOrNull() ?: 0
+                val p = parts[1].toIntOrNull() ?: 0
+                val s = parts[2].toIntOrNull() ?: 0
+                val prog = BookProgress(ch, p, s)
+                progressCache[bookUrl] = prog
+                return prog
+            }
+        }
+
+        // 兼容老版本：若尚无每本书一条的 bp_ 记录，尝试从 reading records / shelf / 旧 SP 键迁移
+        val legacyRec = records().firstOrNull { it.book.url == bookUrl }
+            ?: shelf().firstOrNull { it.book.url == bookUrl }?.let {
+                ReadingRecord(it.book, it.chapterIndex, it.chapterName, it.progress, it.pageIndex)
+            }
+        val ch = legacyRec?.chapterIndex ?: 0
+        val p = sp.getInt("p_${bookUrl.hashCode()}_$ch", legacyRec?.pageIndex ?: 0)
+        val s = sp.getInt("s_${bookUrl.hashCode()}_$ch", 0)
+        val migrated = BookProgress(ch, p, s)
+        if (legacyRec != null || p > 0 || s > 0) {
+            saveBookProgress(bookUrl, migrated)
+        } else {
+            progressCache[bookUrl] = migrated
+        }
+        return migrated
+    }
+
+    /**
+     * 持久化当前书进度（每本书只保留一条记录，只存当前章）
+     */
+    @Synchronized
+    fun saveBookProgress(bookUrl: String, progress: BookProgress) {
+        if (bookUrl.isBlank()) return
+        progressCache[bookUrl] = progress
+        updateChapterHistory(bookUrl, progress.chapterIndex, progress.page, progress.scrollY)
+        val historyStr = serializeChapterHistory(chapterProgressCache[bookUrl] ?: LinkedHashMap())
+        val encoded = if (historyStr.isNotEmpty()) {
+            "${progress.chapterIndex},${progress.page},${progress.scrollY}|$historyStr"
+        } else {
+            "${progress.chapterIndex},${progress.page},${progress.scrollY}"
+        }
+        sp.edit().putString(bookProgressKey(bookUrl), encoded).apply()
+    }
+
+    @Synchronized
+    fun saveBookPage(bookUrl: String, chapterIndex: Int, page: Int) {
+        val cur = loadBookProgress(bookUrl)
+        val existingScroll = if (cur.chapterIndex == chapterIndex) {
+            cur.scrollY
+        } else {
+            chapterProgressCache[bookUrl]?.get(chapterIndex)?.second ?: 0
+        }
+        val updated = BookProgress(chapterIndex = chapterIndex, page = page, scrollY = existingScroll)
+        saveBookProgress(bookUrl, updated)
+    }
+
+    @Synchronized
+    fun loadBookPage(bookUrl: String, chapterIndex: Int): Int {
+        val prog = loadBookProgress(bookUrl)
+        if (prog.chapterIndex == chapterIndex) return prog.page
+        return chapterProgressCache[bookUrl]?.get(chapterIndex)?.first ?: 0
+    }
+
+    @Synchronized
+    fun saveBookScroll(bookUrl: String, chapterIndex: Int, scrollY: Int) {
+        val cur = loadBookProgress(bookUrl)
+        val existingPage = if (cur.chapterIndex == chapterIndex) {
+            cur.page
+        } else {
+            chapterProgressCache[bookUrl]?.get(chapterIndex)?.first ?: 0
+        }
+        val updated = BookProgress(chapterIndex = chapterIndex, page = existingPage, scrollY = scrollY)
+        saveBookProgress(bookUrl, updated)
+    }
+
+    @Synchronized
+    fun loadBookScroll(bookUrl: String, chapterIndex: Int): Int {
+        val prog = loadBookProgress(bookUrl)
+        if (prog.chapterIndex == chapterIndex) return prog.scrollY
+        return chapterProgressCache[bookUrl]?.get(chapterIndex)?.second ?: 0
+    }
+
+    /** 清理旧版本遗留的每章一个键的 p_*_* 与 s_*_* 孤儿键，给 SharedPreferences 彻底瘦身 */
+    private fun cleanupLegacyProgressKeys() {
+        runCatching {
+            val books = (shelf().map { it.book } + records().map { it.book }).distinctBy { it.url }
+            for (b in books) {
+                if (b.url.isNotBlank() && !sp.contains(bookProgressKey(b.url))) {
+                    loadBookProgress(b.url)
+                }
+            }
+            // 不删除旧版 p_*/s_* 键：升级时可能还有未出现在当前书架/记录中的旧书，
+            // 保留它们可避免版本迁移误删阅读历史；新键会优先读取，旧键仅作兼容回退。
+            runCatching { java.io.File(context.cacheDir, "tts_cache").deleteRecursively() }
+            if (sp.contains("tts_voice_id")) {
+                sp.edit().remove("tts_voice_id").apply()
+            }
+        }
+    }
+
+    fun removeRecord(book: Book) {
+        val list = records().filterNot { it.book.url == book.url && it.book.sourceId == book.sourceId }
+        sp.edit().putString("records", ReadingRecord.listToJson(list)).apply()
+        notifyShelfChanged()
+    }
+
+    // ── 漫画书架 ──
+    fun comicShelf(): List<Comic> {
+        val s = sp.getString("comic_shelf_v1", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(s)
+            (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { o -> Comic.from(o) } }
+        }.getOrDefault(emptyList()).filter { it.sourceId != "jm" }
+    }
+
+    fun saveComicShelf(items: List<Comic>) {
+        val arr = JSONArray()
+        items.filter { it.sourceId != "jm" }.forEach { arr.put(it.toJson()) }
+        sp.edit().putString("comic_shelf_v1", arr.toString()).apply()
+        notifyShelfChanged()
+    }
+
+    fun inComicShelf(comic: Comic): Boolean =
+        comic.sourceId != "jm" && comicShelf().any { it.url == comic.url && it.sourceId == comic.sourceId }
+
+    fun addComicToShelf(comic: Comic): List<Comic> {
+        if (comic.sourceId == "jm") return comicShelf()
+        val list = comicShelf().toMutableList()
+        if (list.none { it.url == comic.url && it.sourceId == comic.sourceId }) list.add(0, comic)
+        saveComicShelf(list)
+        return list
+    }
+
+    fun removeComicFromShelf(comic: Comic): List<Comic> {
+        val list = comicShelf().filterNot { it.url == comic.url && it.sourceId == comic.sourceId }
+        saveComicShelf(list)
+        return list
+    }
+
+    // ── 漫画热门榜单本地缓存（秒开） ──
+    fun cachedComicHits(): List<ComicHit> {
+        val s = sp.getString("comic_hot_hits_v2", null) ?: sp.getString("comic_hot_hits_v1", null) ?: return emptyList()
+        val validIds = ComicRepo.sources.map { it.id }.toSet()
+        return runCatching {
+            val arr = JSONArray(s)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val sid = o.optString("sourceId")
+                if (sid !in validIds) return@mapNotNull null
+                val sname = o.optString("sourceName")
+                val carr = o.optJSONArray("list") ?: JSONArray()
+                val clist = (0 until carr.length()).mapNotNull { j ->
+                    carr.optJSONObject(j)?.let { Comic.from(it) }
+                }
+                if (clist.isEmpty()) null else ComicHit(sid, sname, clist, true, 0)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveComicHits(hits: List<ComicHit>) {
+        runCatching {
+            val validIds = ComicRepo.sources.map { it.id }.toSet()
+            val arr = JSONArray()
+            hits.filter { it.ok && it.list.isNotEmpty() && it.sourceId in validIds }.forEach { h ->
+                val ho = JSONObject()
+                ho.put("sourceId", h.sourceId)
+                ho.put("sourceName", h.sourceName)
+                val carr = JSONArray()
+                h.list.take(30).forEach { carr.put(it.toJson()) }
+                ho.put("list", carr)
+                arr.put(ho)
+            }
+            sp.edit().putString("comic_hot_hits_v2", arr.toString()).apply()
+        }
+    }
+
+    // ── 漫画阅读设置 ──
+    /** scroll = 上下滚动；page = 左右翻页（章内） */
+    fun comicMode(): String = sp.getString("comic_mode", "page") ?: "page"
+
+    fun setComicMode(mode: String) {
+        sp.edit().putString("comic_mode", mode).apply()
+    }
+
+    /** 是否允许双指缩放 / 双击放大 */
+    fun comicZoom(): Boolean = sp.getBoolean("comic_zoom", true)
+
+    fun setComicZoom(on: Boolean) {
+        sp.edit().putBoolean("comic_zoom", on).apply()
+    }
+
+    // ── 漫画缓存任务（下载进度持久化，App 重开还在） ──
+    fun loadDownloadTasks(): String? = sp.getString("comic_downloads_v1", null)
+
+    fun saveDownloadTasks(json: String) {
+        sp.edit().putString("comic_downloads_v1", json).apply()
+    }
+
+    fun loadNovelDownloadTasks(): String? = sp.getString("novel_download_tasks_v1", null)
+
+    fun saveNovelDownloadTasks(json: String) {
+        sp.edit().putString("novel_download_tasks_v1", json).apply()
+    }
+
+    // ── 漫画记忆 ──
+    fun comicRecords(): List<ComicRecord> = ComicRecord.listFrom(sp.getString("comic_records", null))
+
+    fun comicRecordOf(comic: Comic): ComicRecord? =
+        comicRecords().firstOrNull { it.comic.url == comic.url }
+
+    private fun comicChapterPagesKey(comicUrl: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest(comicUrl.toByteArray(Charsets.UTF_8))
+        return "cp_" + bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    @Synchronized
+    fun saveComicChapterPage(comicUrl: String, chapterIndex: Int, pageIndex: Int) {
+        if (comicUrl.isBlank()) return
+        val map = comicChapterPageCache.getOrPut(comicUrl) {
+            val raw = sp.getString(comicChapterPagesKey(comicUrl), null).orEmpty()
+            LinkedHashMap<Int, Int>().apply {
+                for (entry in raw.split(';')) {
+                    val kv = entry.split(':')
+                    if (kv.size >= 2) {
+                        val ch = kv[0].toIntOrNull() ?: continue
+                        val p = kv[1].toIntOrNull() ?: 0
+                        put(ch, p)
+                    }
+                }
+            }
+        }
+        map.remove(chapterIndex)
+        map[chapterIndex] = pageIndex.coerceAtLeast(0)
+        while (map.size > 20) {
+            val eldest = map.keys.firstOrNull() ?: break
+            map.remove(eldest)
+        }
+        val encoded = map.entries.joinToString(";") { (ch, p) -> "$ch:$p" }
+        sp.edit().putString(comicChapterPagesKey(comicUrl), encoded).apply()
+    }
+
+    @Synchronized
+    fun loadComicChapterPage(comicUrl: String, chapterIndex: Int): Int {
+        if (comicUrl.isBlank()) return 0
+        val map = comicChapterPageCache.getOrPut(comicUrl) {
+            val raw = sp.getString(comicChapterPagesKey(comicUrl), null).orEmpty()
+            LinkedHashMap<Int, Int>().apply {
+                for (entry in raw.split(';')) {
+                    val kv = entry.split(':')
+                    if (kv.size >= 2) {
+                        val ch = kv[0].toIntOrNull() ?: continue
+                        val p = kv[1].toIntOrNull() ?: 0
+                        put(ch, p)
+                    }
+                }
+            }
+        }
+        return map[chapterIndex] ?: 0
+    }
+
+    fun putComicRecord(comic: Comic, chapterIndex: Int, chapterName: String, pageIndex: Int = 0) {
+        saveComicChapterPage(comic.url, chapterIndex, pageIndex)
+        val list = comicRecords().toMutableList()
+        val idx = list.indexOfFirst { it.comic.url == comic.url }
+        val rec = ComicRecord(comic, chapterIndex, chapterName, pageIndex, System.currentTimeMillis())
+        if (idx >= 0) list[idx] = rec else list.add(0, rec)
+        val sorted = list.sortedByDescending { it.lastReadAt }.take(40)
+        sp.edit().putString("comic_records", ComicRecord.listToJson(sorted)).apply()
+        notifyShelfChanged()
+    }
+
+    /** 详情页拉取到最新封面/简介后，顺手刷新书架与最近在看记录里的元数据 */
+    fun updateComicMetadata(updated: Comic) {
+        if (updated.cover.isBlank()) return
+        var changed = false
+        val shelf = comicShelf().toMutableList()
+        var shelfChanged = false
+        for (i in shelf.indices) {
+            val c = shelf[i]
+            if (c.url == updated.url || (c.name == updated.name && c.sourceId == updated.sourceId)) {
+                if (c.cover != updated.cover || (updated.latest.isNotBlank() && c.latest != updated.latest)) {
+                    shelf[i] = c.copy(
+                        cover = updated.cover,
+                        author = updated.author.ifBlank { c.author },
+                        intro = updated.intro.ifBlank { c.intro },
+                        latest = updated.latest.ifBlank { c.latest },
+                    )
+                    shelfChanged = true
+                    changed = true
+                }
+            }
+        }
+        if (shelfChanged) {
+            val arr = JSONArray()
+            shelf.filter { it.sourceId != "jm" }.forEach { arr.put(it.toJson()) }
+            sp.edit().putString("comic_shelf_v1", arr.toString()).apply()
+        }
+
+        val records = comicRecords().toMutableList()
+        var recChanged = false
+        for (i in records.indices) {
+            val r = records[i]
+            if (r.comic.url == updated.url || (r.comic.name == updated.name && r.comic.sourceId == updated.sourceId)) {
+                if (r.comic.cover != updated.cover) {
+                    records[i] = r.copy(
+                        comic = r.comic.copy(
+                            cover = updated.cover,
+                            author = updated.author.ifBlank { r.comic.author },
+                            intro = updated.intro.ifBlank { r.comic.intro },
+                            latest = updated.latest.ifBlank { r.comic.latest },
+                        )
+                    )
+                    recChanged = true
+                    changed = true
+                }
+            }
+        }
+        if (recChanged) {
+            sp.edit().putString("comic_records", ComicRecord.listToJson(records)).apply()
+        }
+        if (changed) notifyShelfChanged()
+    }
+
+    // ── 章节目录缓存（避免每次进详情都重新抓） ──
+    // 注意：key 带版本号。老版本解析规则有问题时存进来的「假目录」（比如把书页上的
+    // 推荐书单当章节）会一直命中缓存，改规则也修不好，只能换 key 让它自然失效。
+    private fun tocKey(bookUrl: String) = "toc_v2_${bookUrl.hashCode()}"
+
+    fun saveToc(bookUrl: String, chapters: List<Chapter>) {
+        if (!tocSane(bookUrl, chapters)) return
+        val arr = JSONArray()
+        chapters.forEach {
+            arr.put(JSONArray().apply {
+                put(it.name)
+                put(it.url)
+                if (it.volume.isNotBlank()) put(it.volume)
+            })
+        }
+        sp.edit().putString(tocKey(bookUrl), arr.toString()).apply()
+        // 章节 URL 单独留一份，删缓存时才知道该删哪些正文（目录丢了也能删干净）
+        sp.edit().putString(
+            "tocu_${bookUrl.hashCode()}",
+            JSONArray(chapters.map { it.url }).toString(),
+        ).apply()
+    }
+
+    // ── 书籍元数据（缓存管理要显示书名） ──
+    fun rememberBook(book: Book) {
+        if (book.url.isBlank()) return
+        runCatching {
+            sp.edit().putString("bm_${book.url.hashCode()}", book.toJson().toString()).apply()
+        }
+    }
+
+    /** 关联外部书籍与已导入副本，避免再次打开时重复下载。 */
+    fun linkExternalImport(externalUrl: String, imported: Book) {
+        if (externalUrl.isBlank() || imported.url.isBlank()) return
+        runCatching {
+            sp.edit().putString("external_import_${externalUrl.hashCode()}", imported.toJson().toString()).apply()
+        }
+    }
+
+    fun importedForExternal(externalUrl: String): Book? {
+        if (externalUrl.isBlank()) return null
+        return runCatching {
+            sp.getString("external_import_${externalUrl.hashCode()}", null)
+                ?.let { Book.from(JSONObject(it)) }
+        }.getOrNull()
+    }
+
+    /** 本地存过东西的书：元数据 + 书架 + 阅读记录，三处合起来 */
+    fun cachedNovelBooks(): List<Book> {
+        val out = LinkedHashMap<String, Book>()
+        sp.all.keys.filter { it.startsWith("bm_") }.forEach { k ->
+            val raw = sp.getString(k, null) ?: return@forEach
+            runCatching { Book.from(org.json.JSONObject(raw)) }.getOrNull()
+                ?.let { if (it.url.isNotBlank()) out[it.url] = it }
+        }
+        (shelf().map { it.book } + records().map { it.book }).forEach {
+            if (it.url.isNotBlank()) out.putIfAbsent(it.url, it)
+        }
+        return out.values.toList()
+    }
+
+    /** 一本书的正文缓存体检：存了几章、缺几章、有几章是空的、大约占多少（轻量元数据探测，不加载大文件正文入内存） */
+    fun novelCacheEntry(book: Book): NovelCacheEntry {
+        val chs = loadToc(book.url)
+        val missing = ArrayList<Int>()
+        val broken = ArrayList<Int>()
+        var cached = 0
+        var bytes = 0L
+        chs.forEachIndexed { i, ch ->
+            val v2Len = NovelContentCache.getLengthOrNull(book.sourceId, ch.url)
+            val len = v2Len ?: sp.getString("c_${ch.url.hashCode()}", null)?.length?.toLong()
+            when {
+                len == null -> missing += i
+                len < 120 -> broken += i
+                else -> {
+                    cached++
+                    bytes += len
+                }
+            }
+        }
+        return NovelCacheEntry(book, chs.size, cached, missing, broken, bytes)
+    }
+
+    /** 删掉一本书的全部本地内容：目录、正文、元数据 */
+    fun deleteNovelCache(book: Book) {
+        val e = sp.edit()
+        val urls = LinkedHashSet<String>()
+        urls += loadToc(book.url).map { it.url }
+        runCatching {
+            val raw = sp.getString("tocu_${book.url.hashCode()}", null)
+            if (!raw.isNullOrBlank()) {
+                val arr = JSONArray(raw)
+                (0 until arr.length()).forEach { urls += arr.getString(it) }
+            }
+        }
+        urls.filter { it.isNotBlank() }.forEach { u ->
+            NovelContentCache.remove(book.sourceId, u)
+            e.remove("c_${u.hashCode()}")
+        }
+        e.remove(tocKey(book.url))
+        e.remove("toc_${book.url.hashCode()}")
+        e.remove("tocu_${book.url.hashCode()}")
+        e.remove("bm_${book.url.hashCode()}")
+        e.remove(bookProgressKey(book.url))
+        progressCache.remove(book.url)
+        e.apply()
+    }
+
+    /** 清空所有小说正文缓存（连目录和元数据一起） */
+    fun clearNovelCaches() {
+        NovelContentCache.clearAll()
+        progressCache.clear()
+        val e = sp.edit()
+        sp.all.keys.filter {
+            it.startsWith("c_") || it.startsWith("bm_") || it.startsWith("toc_") ||
+                it.startsWith("tocu_") || it.startsWith("toc_v2_") || it.startsWith("bp_")
+        }.forEach { e.remove(it) }
+        e.apply()
+    }
+
+    fun loadToc(bookUrl: String): List<Chapter> {
+        decodeToc(sp.getString(tocKey(bookUrl), null))?.let {
+            if (tocSane(bookUrl, it)) return it
+        }
+        // 老版本的缓存：内容靠谱就顺手迁移过来，省得升级后离线书架被清空；
+        // 不靠谱（推荐书单当章节那种）就丢掉，让它重新抓。
+        val legacy = decodeToc(sp.getString("toc_${bookUrl.hashCode()}", null)) ?: return emptyList()
+        return if (tocSane(bookUrl, legacy)) {
+            saveToc(bookUrl, legacy)
+            legacy
+        } else emptyList()
+    }
+
+    private fun decodeToc(s: String?): List<Chapter>? {
+        if (s.isNullOrBlank()) return null
+        return runCatching {
+            val arr = JSONArray(s)
+            (0 until arr.length()).map {
+                val a = arr.getJSONArray(it)
+                Chapter(a.getString(0), a.getString(1), it, if (a.length() > 2) a.optString(2) else "")
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * 目录是否像话：章节地址不能跟书籍页长一个样。
+     * 「书页 -> /b/123/，章节 -> /b/456/」这种就是把推荐书单当章节了，
+     * 打开当然看到的是别的书的简介。数字统一抹成 N 再比形态。
+     */
+    private fun tocSane(bookUrl: String, chapters: List<Chapter>): Boolean {
+        if (chapters.isEmpty()) return false
+        val bookShape = shapeOf(bookUrl)
+        if (bookShape.isBlank()) return true
+        val same = chapters.count { shapeOf(it.url) == bookShape }
+        return same * 2 < chapters.size
+    }
+
+    private fun shapeOf(url: String): String = runCatching {
+        java.net.URI(url).path.orEmpty().replace(Regex("\\d+"), "N").lowercase()
+    }.getOrDefault("")
+
+    // ── 正文两级缓存（L1 内存 LRU 50章 + L2 磁盘 TTL 24h + 容量上限） ──
+    fun saveContent(url: String, text: String, sourceId: String = "") {
+        if (text.isBlank() || BookRepo.isTranscodeOrPiracyError(text)) return
+        NovelContentCache.put(sourceId, url, text)
+        sp.edit().remove("c_${url.hashCode()}").apply()
+    }
+
+    fun loadContent(url: String, sourceId: String = ""): String? {
+        val cached = NovelContentCache.get(sourceId, url)
+        if (cached != null) return cached
+        val legacy = sp.getString("c_${url.hashCode()}", null)
+        if (!legacy.isNullOrBlank()) {
+            NovelContentCache.put(sourceId, url, legacy)
+            return legacy
+        }
+        return null
+    }
+
+    /**
+     * 这本书本地存了多少章正文（离线能直接读的章数）。
+     * 目录都没存过 = 从来没打开过这本书，正文自然也没有。
+     */
+    fun cachedChaptersOf(book: Book): Int {
+        val chs = loadToc(book.url)
+        if (chs.isEmpty()) return 0
+        return chs.count { loadContent(it.url, book.sourceId) != null }
+    }
+
+    // ── 搜索历史 ──
+    fun history(): MutableList<String> {
+        val s = sp.getString("history", null) ?: return mutableListOf()
+        return runCatching {
+            val a = JSONArray(s)
+            (0 until a.length()).map { a.getString(it) }.toMutableList()
+        }.getOrDefault(mutableListOf())
+    }
+
+    fun pushHistory(key: String) {
+        if (key.isBlank()) return
+        val h = history()
+        h.remove(key)
+        h.add(0, key)
+        while (h.size > 20) h.removeAt(h.size - 1)
+        sp.edit().putString("history", JSONArray(h).toString()).apply()
+    }
+
+    fun clearHistory() = sp.edit().remove("history").apply()
+
+    // ── 书源开关 ──
+    // key 升级到 v6：清理不可用备用源（书趣阁/飞卢），全量启用轻小说文库本地索引、SF轻小说、轻小说百科、ESJ Zone、笔趣书阁、速读谷与17K
+    fun enabledSources(): Set<String> {
+        val s = sp.getString("enabled_sources_v6", null) ?: return Sources.defaultEnabled
+        return runCatching {
+            val a = JSONArray(s)
+            val set = (0 until a.length()).map { a.getString(it) }
+                .filter { id -> Sources.all.any { it.id == id } }
+                .toMutableSet()
+            var changed = false
+            if (!sp.getBoolean("fanqie_default_enabled_v1", false)) {
+                set.add(Fanqie.ID)
+                changed = true
+            }
+            if (!sp.getBoolean("shuqi_default_enabled_v1", false)) {
+                set.add(Shuqi.ID)
+                changed = true
+            }
+            if (!sp.getBoolean("qqreading_default_enabled_v1", false)) {
+                set.add(QqReading.ID)
+                changed = true
+            }
+            if (!sp.getBoolean("esjzone_default_disabled_v1", false)) {
+                set.remove("esjzone")
+                changed = true
+            }
+            if (changed) {
+                sp.edit()
+                    .putString("enabled_sources_v6", JSONArray(set.toList()).toString())
+                    .putBoolean("fanqie_default_enabled_v1", true)
+                    .putBoolean("shuqi_default_enabled_v1", true)
+                    .putBoolean("qqreading_default_enabled_v1", true)
+                    .putBoolean("esjzone_default_disabled_v1", true)
+                    .apply()
+            }
+            set.toSet()
+        }.getOrDefault(Sources.defaultEnabled)
+    }
+
+    fun setSourceEnabled(id: String, on: Boolean): Set<String> {
+        val cur = enabledSources().toMutableSet()
+        if (on) cur.add(id) else cur.remove(id)
+        sp.edit().putString("enabled_sources_v6", JSONArray(cur.toList()).toString()).apply()
+        return cur
+    }
+
+    // ── 网络代理 ──
+    fun officialProxyEnabled(): Boolean = false
+
+    fun setOfficialProxyEnabled(enabled: Boolean) {
+        sp.edit().putBoolean("official_proxy_enabled", false).apply()
+        applyEffectiveProxy()
+    }
+
+    fun vpnSplitEnabled(): Boolean = false
+
+    fun setVpnSplitEnabled(enabled: Boolean) {
+        sp.edit().putBoolean("vpn_split_enabled", false).apply()
+        applyEffectiveProxy()
+    }
+
+    fun isVpnActive(): Boolean = false
+
+    fun applyEffectiveProxy() {
+        // 清理老旧官方代理状态
+        if (sp.getBoolean("official_proxy_enabled", false)) {
+            sp.edit().putBoolean("official_proxy_enabled", false).apply()
+        }
+        runCatching { OfficialVlessProxyServer.stop() }
+        Net.setOfficialProxyActive(false)
+
+        val custom = proxy()
+        if (custom.enabled && custom.usable) {
+            Net.setProxy(custom)
+        } else {
+            Net.setProxy(Net.ProxyCfg(enabled = false))
+        }
+        Net.setCloudflarePreferredEnabled(cfPreferredIpEnabled())
+    }
+
+    fun proxy(): Net.ProxyCfg = Net.ProxyCfg(
+        enabled = sp.getBoolean("proxy_on", false),
+        socks = sp.getBoolean("proxy_socks", false),
+        host = sp.getString("proxy_host", "") ?: "",
+        port = sp.getInt("proxy_port", 0),
+        user = sp.getString("proxy_user", "") ?: "",
+        pass = sp.getString("proxy_pass", "") ?: "",
+    )
+
+    fun saveProxy(cfg: Net.ProxyCfg) {
+        sp.edit()
+            .putBoolean("proxy_on", cfg.enabled)
+            .putBoolean("proxy_socks", cfg.socks)
+            .putString("proxy_host", cfg.host.trim())
+            .putInt("proxy_port", cfg.port)
+            .putString("proxy_user", cfg.user)
+            .putString("proxy_pass", cfg.pass)
+            .apply()
+        if (cfg.enabled) {
+            // 二选一互斥：开启自己填代理时，关闭官方代理
+            sp.edit().putBoolean("official_proxy_enabled", false).apply()
+        }
+        applyEffectiveProxy()
+    }
+
+    // ── 阅读设置 ──
+    fun readerPrefs(): ReaderPrefs = ReaderPrefs(
+        fontSize = sp.getFloat("font_size", 19f),
+        lineHeight = sp.getFloat("line_height", 1.75f),
+        themeIndex = sp.getInt("theme", 0),
+        pageMode = sp.getInt("page_mode", 1),
+        indent = sp.getBoolean("indent", true),
+        convertSimplified = sp.getBoolean("convert_simplified", false),
+    )
+
+    // ── 软件更新设置 ──
+    fun autoCheckUpdate(): Boolean = sp.getBoolean("auto_check_update", true)
+
+    fun setAutoCheckUpdate(on: Boolean) {
+        sp.edit().putBoolean("auto_check_update", on).apply()
+    }
+
+    fun ignoredUpdateVersion(): String = sp.getString("ignored_update_version", "") ?: ""
+
+    fun setIgnoredUpdateVersion(version: String) {
+        sp.edit().putString("ignored_update_version", version.trim()).apply()
+    }
+
+    fun saveReaderPrefs(p: ReaderPrefs) {
+        sp.edit()
+            .putFloat("font_size", p.fontSize)
+            .putFloat("line_height", p.lineHeight)
+            .putInt("theme", p.themeIndex)
+            .putInt("page_mode", p.pageMode)
+            .putBoolean("indent", p.indent)
+            .putBoolean("convert_simplified", p.convertSimplified)
+            .apply()
+    }
+
+    // ── 站点 Cookie 凭据持久化（Keystore 加密，支持 Cloudflare 质询与登录凭据同步） ──
+    fun saveHostCookies(host: String, cookieHeader: String) {
+        val clean = host.removePrefix("http://").removePrefix("https://").substringBefore('/')
+        val encrypted = SecureStore.encrypt(cookieHeader)
+        sp.edit().putString("cookie_$clean", encrypted).apply()
+    }
+
+    fun loadHostCookies(host: String): String? {
+        val clean = host.removePrefix("http://").removePrefix("https://").substringBefore('/')
+        val raw = sp.getString("cookie_$clean", null) ?: return null
+        val decrypted = SecureStore.decrypt(raw)
+        if (!raw.startsWith("enc_v1:") && decrypted.isNotBlank()) {
+            sp.edit().putString("cookie_$clean", SecureStore.encrypt(decrypted)).apply()
+        }
+        return decrypted.ifBlank { null }
+    }
+
+    fun allSavedCookies(): Map<String, String> {
+        val out = mutableMapOf<String, String>()
+        for ((k, v) in sp.all) {
+            if (k.startsWith("cookie_") && v is String) {
+                val host = k.removePrefix("cookie_")
+                val decrypted = SecureStore.decrypt(v)
+                if (decrypted.isNotBlank()) {
+                    out[host] = decrypted
+                }
+            }
+        }
+        return out
+    }
+
+    // ── ActiveBases 镜像持久化（24h TTL） ──
+    fun saveActiveBase(sourceId: String, base: String, timestamp: Long = System.currentTimeMillis()) {
+        sp.edit().putString("active_base_$sourceId", "$base|$timestamp").apply()
+    }
+
+    fun loadActiveBases(): Map<String, Pair<String, Long>> {
+        val out = HashMap<String, Pair<String, Long>>()
+        val now = System.currentTimeMillis()
+        val ttl = 24L * 3600 * 1000L
+        for ((k, v) in sp.all) {
+            if (k.startsWith("active_base_") && v is String) {
+                val sid = k.removePrefix("active_base_")
+                val parts = v.split("|")
+                if (parts.size == 2) {
+                    val base = parts[0]
+                    val ts = parts[1].toLongOrNull() ?: 0L
+                    if (now - ts <= ttl) {
+                        out[sid] = base to ts
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    // ── 书源健康指标持久化 ──
+    fun saveSourceMetrics(json: String) {
+        sp.edit().putString("source_health_metrics_v2", json).apply()
+    }
+
+    fun loadSourceMetrics(): String? = sp.getString("source_health_metrics_v2", null)
+
+    // ── JM 入口启用控制（彩蛋解锁） ──
+    fun isJmEnabled(): Boolean = sp.getBoolean("jm_enabled", false)
+
+    fun setJmEnabled(enabled: Boolean) {
+        sp.edit().putBoolean("jm_enabled", enabled).apply()
+    }
+
+    // ── 轻小说文库自定义反代 / Worker / CDN ──
+    fun wenku8ProxyUrl(): String {
+        val value = sp.getString("wenku8_proxy_url", null)?.trim().orEmpty()
+        return if (value.isBlank() || value.contains("wenku8-proxy.storm-snow.workers.dev") || value.contains("wenku8-proxy.pages.dev")) "https://wenku8-proxy.us.ci" else value
+    }
+
+    fun setWenku8ProxyUrl(url: String) {
+        sp.edit().putString("wenku8_proxy_url", url.trim()).apply()
+    }
+
+    // ── JMcomic 自定义反代 / 镜像源 / 直连模式 ──
+    companion object {
+        const val DEFAULT_JM_MIRROR = "https://jm-proxy.us.ci"
+    }
+
+    fun jmProxyUrl(): String {
+        val value = sp.getString("jm_proxy_url", null)?.trim().orEmpty()
+        return if (value.isBlank() || value.contains("jm-proxy.storm-snow.workers.dev") || value.contains("jm-proxy.pages.dev")) DEFAULT_JM_MIRROR else value
+    }
+
+    fun setJmProxyUrl(url: String) {
+        sp.edit().putString("jm_proxy_url", url.trim()).apply()
+    }
+
+    fun isJmDirectEnabled(): Boolean = sp.getBoolean("jm_direct_mode", false)
+
+    fun setJmDirectEnabled(direct: Boolean) {
+        sp.edit().putBoolean("jm_direct_mode", direct).apply()
+    }
+
+    // ── Z-Library 自定义反代 / Pages / Worker ──
+    fun zlibProxyUrl(): String {
+        val value = sp.getString("zlib_proxy_url", null)?.trim().orEmpty()
+        return if (value.isBlank() || value.contains("zlib-proxy-bs3.pages.dev")) "https://zlib-proxy.us.ci" else value
+    }
+
+    fun setZlibProxyUrl(url: String) {
+        sp.edit().putString("zlib_proxy_url", url.trim()).apply()
+    }
+
+    // ── ESJ Zone 自定义反代 / Pages / Worker ──
+    fun esjProxyUrl(): String {
+        val value = sp.getString("esj_proxy_url", null)?.trim().orEmpty()
+        return if (value.isBlank() || value.contains("esj-proxy.pages.dev")) "https://esj-proxy.us.ci" else value
+    }
+
+    fun setEsjProxyUrl(url: String) {
+        sp.edit().putString("esj_proxy_url", url.trim()).apply()
+    }
+
+    // ── 实验性：公告通知铃铛 ──
+    var isNoticeEnabled by mutableStateOf(sp.getBoolean("exp_notice_enabled", false))
+        private set
+
+    fun saveNoticeEnabled(enabled: Boolean) {
+        isNoticeEnabled = enabled
+        sp.edit().putBoolean("exp_notice_enabled", enabled).apply()
+    }
+
+    fun noticeUrl(): String {
+        val value = sp.getString("notice_api_url", null)?.trim().orEmpty()
+        return if (value.isBlank() || value.contains("workers.dev")) "https://shijuan-notice.pages.dev/api/notices" else value
+    }
+
+    fun readNoticeId(): String = sp.getString("read_notice_id", "").orEmpty()
+
+    fun setReadNoticeId(id: String) {
+        sp.edit().putString("read_notice_id", id).apply()
+    }
+
+    // ── 实验性：Material 3 Expressive 动效与形态（仅经典 MD 主题下展示） ──
+    var isM3ExpressiveEnabled by mutableStateOf(sp.getBoolean("exp_m3_expressive", false))
+        private set
+
+    fun saveM3ExpressiveEnabled(enabled: Boolean) {
+        isM3ExpressiveEnabled = enabled
+        sp.edit().putBoolean("exp_m3_expressive", enabled).apply()
+    }
+
+    // ── 主题风格与深色模式偏好 ──
+    var currentThemeStyle by mutableIntStateOf(sp.getInt("app_theme_style", 0))
+        private set
+    var currentThemeMode by mutableIntStateOf(sp.getInt("app_theme_mode", 0))
+        private set
+
+    fun appThemeStyle(): Int = currentThemeStyle
+    fun setAppThemeStyle(style: Int) {
+        currentThemeStyle = style
+        sp.edit().putInt("app_theme_style", style).apply()
+    }
+
+    fun appThemeMode(): Int = currentThemeMode
+    fun setAppThemeMode(mode: Int) {
+        currentThemeMode = mode
+        sp.edit().putInt("app_theme_mode", mode).apply()
+    }
+
+    // ── 经典 Material Design 2 (Android 6/7) 开关 ──
+    var isMd2Unlocked by mutableStateOf(sp.getBoolean("md2_unlocked", false))
+        private set
+    var isMd2Enabled by mutableStateOf(sp.getBoolean("md2_enabled", false))
+        private set
+
+    fun saveMd2Unlocked(unlocked: Boolean) {
+        isMd2Unlocked = unlocked
+        sp.edit().putBoolean("md2_unlocked", unlocked).apply()
+    }
+
+    fun saveMd2Enabled(enabled: Boolean) {
+        isMd2Enabled = enabled
+        sp.edit().putBoolean("md2_enabled", enabled).apply()
+    }
+
+    // ── 调色盘自定义种子颜色 ──
+    var customThemeSeedColor: Int? by mutableStateOf(
+        if (sp.contains("custom_theme_seed_color")) sp.getInt("custom_theme_seed_color", 0) else null
+    )
+        private set
+
+    fun saveCustomThemeSeedColor(color: Int?) {
+        customThemeSeedColor = color
+        if (color != null) {
+            sp.edit().putInt("custom_theme_seed_color", color).apply()
+        } else {
+            sp.edit().remove("custom_theme_seed_color").apply()
+        }
+    }
+
+    // ── 调色盘：跟随系统 Material 3 动态取色 ──
+    var isFollowSystemM3: Boolean by mutableStateOf(
+        sp.getBoolean("follow_system_m3", false)
+    )
+        private set
+
+    fun saveFollowSystemM3(enabled: Boolean) {
+        isFollowSystemM3 = enabled
+        sp.edit().putBoolean("follow_system_m3", enabled).apply()
+    }
+
+    // ── 界面缩放与字体缩放（与桌面端同步，独立持久化） ──
+    var uiScale: Float by mutableStateOf(
+        normalizeUiScale(sp.getFloat("ui_scale", 1.0f))
+    )
+        private set
+
+    var fontScale: Float by mutableStateOf(
+        normalizeFontScaleValue(sp.getFloat("font_scale", 1.0f))
+    )
+        private set
+
+    fun normalizeUiScale(scale: Float): Float =
+        ((scale * 20f).roundToInt() / 20f).coerceIn(0.70f, 1.60f)
+
+    fun normalizeFontScaleValue(scale: Float): Float =
+        ((scale * 20f).roundToInt() / 20f).coerceIn(0.70f, 1.60f)
+
+    fun saveUiScale(scale: Float) {
+        val norm = normalizeUiScale(scale)
+        uiScale = norm
+        sp.edit().putFloat("ui_scale", norm).apply()
+    }
+
+    fun resetUiScale() = saveUiScale(1.0f)
+
+    fun saveFontScale(scale: Float) {
+        val norm = normalizeFontScaleValue(scale)
+        fontScale = norm
+        sp.edit().putFloat("font_scale", norm).apply()
+    }
+
+    fun resetFontScale() = saveFontScale(1.0f)
+
+    // ── 液态玻璃质感 (Liquid Glass · 方案三透镜折射算法) 全局开关 ──
+    var isLiquidGlassEnabled: Boolean by mutableStateOf(
+        sp.getBoolean("liquid_glass_enabled", false)
+    )
+        private set
+
+    fun saveLiquidGlassEnabled(enabled: Boolean) {
+        isLiquidGlassEnabled = enabled
+        sp.edit().putBoolean("liquid_glass_enabled", enabled).apply()
+    }
+
+    // ── 实验性功能：Cloudflare 优选 IP（默认关闭，开启后对内置 CF 反代域名启用） ──
+    fun cfPreferredIpEnabled(): Boolean = sp.getBoolean("cf_preferred_ip_enabled", false)
+
+    fun setCfPreferredIpEnabled(enabled: Boolean) {
+        sp.edit().putBoolean("cf_preferred_ip_enabled", enabled).apply()
+        Net.setCloudflarePreferredEnabled(enabled)
+    }
+
+    // ── 实验性功能：电子书模式（Kindle 墨水屏） ──
+    var isEinkModeEnabled: Boolean by mutableStateOf(
+        sp.getBoolean("eink_mode_enabled", false)
+    )
+        private set
+
+    fun saveEinkModeEnabled(enabled: Boolean) {
+        isEinkModeEnabled = enabled
+        sp.edit().putBoolean("eink_mode_enabled", enabled).apply()
+    }
+
+    /** "oled" 或 "lcd" */
+    var einkScreenType: String by mutableStateOf(
+        sp.getString("eink_screen_type", "oled") ?: "oled"
+    )
+        private set
+
+    fun saveEinkScreenType(type: String) {
+        val norm = if (type == "lcd") "lcd" else "oled"
+        einkScreenType = norm
+        sp.edit().putString("eink_screen_type", norm).apply()
+    }
+
+    /** LCD 模式下是否使用黑色背景（false = 白色背景，true = 黑色背景） */
+    var einkLcdDark: Boolean by mutableStateOf(
+        sp.getBoolean("eink_lcd_dark", false)
+    )
+        private set
+
+    fun saveEinkLcdDark(dark: Boolean) {
+        einkLcdDark = dark
+        sp.edit().putBoolean("eink_lcd_dark", dark).apply()
+    }
+
+    val isEinkDarkBackground: Boolean
+        get() = isEinkModeEnabled && (einkScreenType == "oled" || einkLcdDark)
+
+    // ── 实验性功能：开发者模式（完整日志 + 搜索诊断） ──
+    var isDevModeEnabled: Boolean by mutableStateOf(
+        sp.getBoolean("dev_mode_experimental_enabled", false)
+    )
+        private set
+
+    fun saveDevModeEnabled(enabled: Boolean) {
+        isDevModeEnabled = enabled
+        DevLog.enabled = enabled
+        sp.edit().putBoolean("dev_mode_experimental_enabled", enabled).apply()
+        if (enabled) DevLog.d("DevMode", "开发者模式已开启，日志文件：${DevLog.logFilePath()}")
+    }
+
+    fun ttsSpeed(): Float = sp.getFloat("tts_speed", 1.0f).coerceIn(0.5f, 2.5f)
+    fun setTtsSpeed(speed: Float) {
+        sp.edit().putFloat("tts_speed", speed.coerceIn(0.5f, 2.5f)).apply()
+    }
+
+    fun ttsEngineMode(): String {
+        val saved = sp.getString("tts_engine_mode", null)
+        return when (saved) {
+            "local_onnx", "system" -> saved
+            else -> if (MobeiModelManager.isModelReady(context)) "local_onnx" else "system"
+        }
+    }
+
+    fun setTtsEngineMode(mode: String) {
+        val normalized = if (mode == "local_onnx") "local_onnx" else "system"
+        sp.edit().putString("tts_engine_mode", normalized).apply()
+    }
+
+    fun ttsLocalSpeakerSid(): Int = sp.getInt("tts_local_speaker_sid", -1)
+    fun setTtsLocalSpeakerSid(sid: Int) {
+        sp.edit().putInt("tts_local_speaker_sid", sid).apply()
+    }
+
+    fun saveTtsProgress(chapterKey: String, segmentIndex: Int) {
+        if (chapterKey.isBlank()) return
+        sp.edit().putInt("tts_seg_${chapterKey.hashCode()}", segmentIndex.coerceAtLeast(0)).apply()
+    }
+
+    fun loadTtsProgress(chapterKey: String): Int {
+        if (chapterKey.isBlank()) return 0
+        return sp.getInt("tts_seg_${chapterKey.hashCode()}", 0).coerceAtLeast(0)
+    }
+
+    /** 清除离线缓存；保留书架、阅读进度、搜索历史和应用设置。 */
+    fun clearAll() {
+        clearNovelCaches()
+        runCatching { ComicDownloader.clearAll() }
+        // 只清临时缓存，不触碰 files/imported 等书架数据目录。
+        runCatching { context.cacheDir.listFiles()?.forEach { it.deleteRecursively() } }
+    }
+}

@@ -1,0 +1,26 @@
+*.iml
+.gradle/
+local.properties
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild
+.cxx
+
+# 构建产物与安装包不进版本库
+*.apk
+*.apk.idsig
+*.aab
+*.ipa
+output/
+.kotlin/
+.wrangler/
+
+# 签名文件与私有密钥
+*.jks
+*.keystore
+keystore/
+
+
+RELEASE_NOTES_*.md
