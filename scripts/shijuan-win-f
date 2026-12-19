@@ -93,9 +93,8 @@ def save_last_mode(win_id: str, mode: str) -> None:
 
 
 def is_shijuan_window(win: dict) -> bool:
-    app_id = str(win.get("app_id") or "")
-    title = str(win.get("title") or "")
-    return app_id in SHJ_APP_IDS or "拾卷" in title or "Shijuan" in title
+    app_id = str(win.get("app_id") or "").strip()
+    return app_id in SHJ_APP_IDS
 
 
 def main() -> int:

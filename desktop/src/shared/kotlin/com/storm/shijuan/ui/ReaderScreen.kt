@@ -721,7 +721,7 @@ fun ReaderScreen(
                     val bodyText = remember(effectiveText, prefs.indent) {
                         TextPaginator.normalize(effectiveText, prefs.indent)
                     }
-                    Box(Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                         key(currentBook.url, index, prefs.fontSize, prefs.lineHeight, prefs.indent, prefs.convertSimplified, mode) {
                             PagedChapter(
                                 bodyText = bodyText,
@@ -729,7 +729,11 @@ fun ReaderScreen(
                                 prefs = statePrefs,
                                 colors = theme,
                                 initialPage = targetPageForChapter,
-                                modifier = Modifier.fillMaxSize().padding(horizontal = 22.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth()
+                                    .widthIn(max = 900.dp)
+                                    .padding(horizontal = 22.dp, vertical = 8.dp),
                                 hasNextChapter = index < currentChapters.lastIndex,
                                 onPagerReady = { p, count ->
                                     pagerState = p
@@ -773,18 +777,25 @@ fun ReaderScreen(
                     val effectiveTitle = remember(rawTitle, prefs.convertSimplified) {
                         if (prefs.convertSimplified) ChineseConverter.toSimplified(rawTitle) else rawTitle
                     }
-                    Column(
+                    Box(
                         Modifier
                             .fillMaxSize()
-                            .verticalScroll(scrollState)
-                            .padding(horizontal = 22.dp)
+                            .verticalScroll(scrollState),
+                        contentAlignment = Alignment.TopCenter,
                     ) {
-                        Spacer(Modifier.height(10.dp))
-                        ChapterTitle(effectiveTitle, chapter?.volume.orEmpty(), prefs, theme)
-                        BodyText(effectiveText, prefs, theme, onImageClick = { previewImageUrl = it })
-                        Spacer(Modifier.height(24.dp))
-                        FootNav(index, currentChapters.size, theme) { }
-                        Spacer(Modifier.height(60.dp))
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 900.dp)
+                                .padding(horizontal = 22.dp)
+                        ) {
+                            Spacer(Modifier.height(10.dp))
+                            ChapterTitle(effectiveTitle, chapter?.volume.orEmpty(), prefs, theme)
+                            BodyText(effectiveText, prefs, theme, onImageClick = { previewImageUrl = it })
+                            Spacer(Modifier.height(24.dp))
+                            FootNav(index, currentChapters.size, theme) { }
+                            Spacer(Modifier.height(60.dp))
+                        }
                     }
                 }
             }

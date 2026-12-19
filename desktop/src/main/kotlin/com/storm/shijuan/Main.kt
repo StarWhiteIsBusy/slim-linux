@@ -557,8 +557,7 @@ fun ShijuanApp(store: Store) {
                 val screenWidthDp = LocalConfiguration.current.screenWidthDp
                 val contentMaxWidth by animateDpAsState(
                     targetValue = when {
-                        route is Route.ComicRead -> 2400.dp
-                        route is Route.Reader -> 960.dp
+                        route is Route.ComicRead || route is Route.Reader -> 4096.dp
                         screenWidthDp <= 1320 -> 1320.dp
                         else -> 1040.dp
                     },
