@@ -10,8 +10,13 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.isActive
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextStyle
@@ -369,16 +374,110 @@ private val EinkDarkColors = darkColorScheme(
     onError = Color.Black,
 )
 
+private fun readLinuxSystemDarkTheme(fallback: Boolean): Boolean {
+    // 1. xdg-desktop-portal (niri / GNOME / KDE / Hyprland 通用实时深浅色信号)
+    runCatching {
+        val proc = ProcessBuilder(
+            "gdbus", "call", "--session",
+            "--dest", "org.freedesktop.portal.Desktop",
+            "--object-path", "/org/freedesktop/portal/desktop",
+            "--method", "org.freedesktop.portal.Settings.Read",
+            "org.freedesktop.appearance", "color-scheme",
+        ).redirectErrorStream(true).start()
+        val ok = proc.waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!ok) {
+            proc.destroyForcibly()
+            return@runCatching null
+        }
+        val out = proc.inputStream.bufferedReader().readText()
+        when {
+            out.contains("uint32 1") -> true
+            out.contains("uint32 2") -> false
+            else -> null
+        }
+    }.getOrNull()?.let { return it }
+
+    // 2. gsettings (GNOME / GTK 桌面回退)
+    runCatching {
+        val proc = ProcessBuilder(
+            "gsettings", "get", "org.gnome.desktop.interface", "color-scheme",
+        ).redirectErrorStream(true).start()
+        val ok = proc.waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (!ok) {
+            proc.destroyForcibly()
+            return@runCatching null
+        }
+        val out = proc.inputStream.bufferedReader().readText().trim()
+        when {
+            out.contains("prefer-dark") -> true
+            out.contains("prefer-light") -> false
+            else -> null
+        }
+    }.getOrNull()?.let { return it }
+
+    // 3. GTK4 settings.ini 回退
+    val ini = java.io.File(System.getProperty("user.home"), ".config/gtk-4.0/settings.ini")
+    if (ini.isFile) {
+        val text = runCatching { ini.readText() }.getOrDefault("")
+        if (text.contains("gtk-application-prefer-dark-theme=1")) return true
+        if (text.contains("gtk-application-prefer-dark-theme=0")) return false
+    }
+
+    return fallback
+}
+
 @Composable
 fun rememberSystemDarkTheme(): Boolean {
     val composeDark = isSystemInDarkTheme()
-    return remember(composeDark) {
-        val ini = java.io.File(System.getProperty("user.home"), ".config/gtk-4.0/settings.ini")
-        val iniDark = if (ini.isFile) {
-            runCatching { ini.readText().contains("gtk-application-prefer-dark-theme=1") }.getOrDefault(false)
-        } else false
-        composeDark || iniDark
+    var systemDark by remember { mutableStateOf(readLinuxSystemDarkTheme(composeDark)) }
+
+    LaunchedEffect(composeDark) {
+        systemDark = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            readLinuxSystemDarkTheme(composeDark)
+        }
     }
+
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            while (isActive) {
+                var monitorStarted = false
+                try {
+                    val proc = ProcessBuilder(
+                        "gdbus", "monitor", "--session",
+                        "--dest", "org.freedesktop.portal.Desktop",
+                        "--object-path", "/org/freedesktop/portal/desktop",
+                    ).redirectErrorStream(true).start()
+                    monitorStarted = true
+                    try {
+                        proc.inputStream.bufferedReader().use { reader ->
+                            while (isActive) {
+                                val line = reader.readLine() ?: break
+                                if (line.contains("color-scheme") || line.contains("SettingChanged")) {
+                                    val latest = readLinuxSystemDarkTheme(composeDark)
+                                    if (latest != systemDark) systemDark = latest
+                                }
+                            }
+                        }
+                    } finally {
+                        proc.destroyForcibly()
+                    }
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                    throw kotlinx.coroutines.CancellationException()
+                } catch (_: Throwable) {
+                    // monitor 不可用时退回轻量轮询
+                }
+                if (!monitorStarted) {
+                    kotlinx.coroutines.delay(2000L)
+                    val latest = readLinuxSystemDarkTheme(composeDark)
+                    if (latest != systemDark) systemDark = latest
+                } else {
+                    kotlinx.coroutines.delay(1000L)
+                }
+            }
+        }
+    }
+
+    return systemDark
 }
 
 fun resolveLinuxSystemM3SeedColor(dark: Boolean): Color {

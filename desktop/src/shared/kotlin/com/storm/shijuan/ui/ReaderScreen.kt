@@ -14,7 +14,9 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -138,10 +140,19 @@ fun ReaderScreen(
 
     val einkMode = LocalEinkMode.current
     val einkDark = LocalEinkDark.current
+    val appIsDark = ThemeColorGenerator.calculateLuminance(MaterialTheme.colorScheme.background) < 0.5f
+    var manualThemeInDark by remember(appIsDark) { mutableStateOf(false) }
+    val baseThemeIndex = prefs.themeIndex.coerceIn(0, ReaderThemes.lastIndex)
+    val baseTheme = ReaderThemes[baseThemeIndex]
+    val effectiveThemeIndex = if (!einkMode && appIsDark && !manualThemeInDark && ThemeColorGenerator.calculateLuminance(baseTheme.bg) > 0.5f) {
+        if (baseThemeIndex == 5) 6 else 3
+    } else {
+        baseThemeIndex
+    }
     val theme = if (einkMode) {
         if (einkDark) EinkDarkReaderTheme else EinkReaderTheme
     } else {
-        ReaderThemes.getOrElse(prefs.themeIndex) { ReaderThemes[0] }
+        ReaderThemes.getOrElse(effectiveThemeIndex) { ReaderThemes[0] }
     }
     val ctx = LocalContext.current
     val uriHandler = LocalUriHandler.current
@@ -780,6 +791,36 @@ fun ReaderScreen(
             }
         }
 
+        // ── 顶部栏 & 底部栏自适应边距（小说内容布局保持不变） ──
+        val readerWinWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+        val topBarHPad by animateDpAsState(
+            targetValue = when {
+                readerWinWidthDp < 480 -> 6.dp
+                readerWinWidthDp < 700 -> 18.dp
+                else -> 34.dp
+            },
+            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+            label = "readerTopBarHPad",
+        )
+        val bottomSliderHPad by animateDpAsState(
+            targetValue = when {
+                readerWinWidthDp < 480 -> 16.dp
+                readerWinWidthDp < 700 -> 24.dp
+                else -> 40.dp
+            },
+            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+            label = "readerBottomSliderHPad",
+        )
+        val bottomActionHPad by animateDpAsState(
+            targetValue = when {
+                readerWinWidthDp < 480 -> 0.dp
+                readerWinWidthDp < 700 -> 14.dp
+                else -> 28.dp
+            },
+            animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow),
+            label = "readerBottomActionHPad",
+        )
+
         // ── 顶部栏 ──
         AnimatedVisibility(
             visible = showBar,
@@ -787,31 +828,38 @@ fun ReaderScreen(
             exit = if (einkMode) androidx.compose.animation.ExitTransition.None else fadeOut(tween(180)) + slideOutVertically(tween(220, easing = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f))) { -it },
             modifier = Modifier.align(Alignment.TopCenter),
         ) {
-            Row(
+            Box(
                 Modifier
                     .fillMaxWidth()
                     .background(theme.bar)
-                    .statusBarsPadding()
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .statusBarsPadding(),
+                contentAlignment = Alignment.Center,
             ) {
-                IconButton(onClick = {
-                    onBack()
-                }) {
-                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = theme.text)
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        currentBook.name, color = theme.text, style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "${index + 1} / ${currentChapters.size}",
-                        color = theme.text.copy(alpha = 0.6f), fontSize = 11.sp,
-                    )
-                }
-                IconButton(onClick = { showToc = true }) {
-                    Icon(Icons.Rounded.FormatListBulleted, "目录", tint = theme.text)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 840.dp)
+                        .padding(horizontal = topBarHPad, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = {
+                        onBack()
+                    }) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = theme.text)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            currentBook.name, color = theme.text, style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "${index + 1} / ${currentChapters.size}",
+                            color = theme.text.copy(alpha = 0.6f), fontSize = 11.sp,
+                        )
+                    }
+                    IconButton(onClick = { showToc = true }) {
+                        Icon(Icons.Rounded.FormatListBulleted, "目录", tint = theme.text)
+                    }
                 }
             }
         }
@@ -823,65 +871,72 @@ fun ReaderScreen(
             exit = if (einkMode) androidx.compose.animation.ExitTransition.None else fadeOut(tween(180)) + slideOutVertically(tween(220, easing = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f))) { it },
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
-            Column(
+            Box(
                 Modifier
                     .fillMaxWidth()
                     .background(theme.bar)
                     .navigationBarsPadding()
                     .padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                if (prefs.isPaged && pageCount > 1) {
-                    val shownPage = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 840.dp),
+                ) {
+                    if (prefs.isPaged && pageCount > 1) {
+                        val shownPage = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = bottomSliderHPad, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "${shownPage + 1} / $pageCount",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = theme.text.copy(alpha = 0.75f),
+                                modifier = Modifier.width(58.dp),
+                            )
+                            AdaptiveSlider(
+                                value = shownPage.toFloat(),
+                                onValueChange = {
+                                    // 拖动期间只更新轻量状态，避免每个触摸事件都驱动 Pager 重组和布局。
+                                    sliderPage = it.roundToInt().coerceIn(0, pageCount - 1)
+                                },
+                                onValueChangeFinished = {
+                                    val target = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
+                                    sliderPage = null
+                                    val pager = pagerState
+                                    scope.launch { pager?.scrollToPage(target) }
+                                },
+                                vibrateOnSteps = true,
+                                valueRange = 0f..(pageCount - 1).toFloat(),
+                                steps = (pageCount - 2).coerceAtLeast(0),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                            .padding(horizontal = bottomActionHPad, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            "${shownPage + 1} / $pageCount",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = theme.text.copy(alpha = 0.75f),
-                            modifier = Modifier.width(58.dp),
-                        )
-                        AdaptiveSlider(
-                            value = shownPage.toFloat(),
-                            onValueChange = {
-                                // 拖动期间只更新轻量状态，避免每个触摸事件都驱动 Pager 重组和布局。
-                                sliderPage = it.roundToInt().coerceIn(0, pageCount - 1)
-                            },
-                            onValueChangeFinished = {
-                                val target = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
-                                sliderPage = null
-                                val pager = pagerState
-                                scope.launch { pager?.scrollToPage(target) }
-                            },
-                            vibrateOnSteps = true,
-                            valueRange = 0f..(pageCount - 1).toFloat(),
-                            steps = (pageCount - 2).coerceAtLeast(0),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BarAction("上一章", Icons.AutoMirrored.Rounded.KeyboardArrowLeft, theme, index > 0) {
-                        switchChapter(index - 1)
-                    }
-                    BarAction("目录", Icons.Rounded.FormatListBulleted, theme, true) { showToc = true }
-                    BarAction("听书", Icons.Rounded.Headphones, theme, !loading && content != null) {
-                        showBar = false
-                        startTtsForCurrentChapter()
-                    }
-                    BarAction("设置", Icons.Rounded.TextFields, theme, true) { showSettings = true }
-                    BarAction("下一章", Icons.AutoMirrored.Rounded.KeyboardArrowRight, theme, index < currentChapters.size - 1) {
-                        switchChapter(index + 1)
+                        BarAction("上一章", Icons.AutoMirrored.Rounded.KeyboardArrowLeft, theme, index > 0) {
+                            switchChapter(index - 1)
+                        }
+                        BarAction("目录", Icons.Rounded.FormatListBulleted, theme, true) { showToc = true }
+                        BarAction("听书", Icons.Rounded.Headphones, theme, !loading && content != null) {
+                            showBar = false
+                            startTtsForCurrentChapter()
+                        }
+                        BarAction("设置", Icons.Rounded.TextFields, theme, true) { showSettings = true }
+                        BarAction("下一章", Icons.AutoMirrored.Rounded.KeyboardArrowRight, theme, index < currentChapters.size - 1) {
+                            switchChapter(index + 1)
+                        }
                     }
                 }
             }
@@ -1513,11 +1568,12 @@ fun ReaderScreen(
                                     .clip(adaptiveShape(10.dp, 2.dp))
                                     .background(t.bg)
                                     .clickable {
+                                        if (appIsDark) manualThemeInDark = true
                                         prefs = prefs.copy(themeIndex = i)
                                         store.saveReaderPrefs(prefs)
                                     }
                             ) {
-                                if (i == prefs.themeIndex) {
+                                if (i == effectiveThemeIndex) {
                                     Icon(
                                         Icons.Rounded.Check, null,
                                         Modifier.size(18.dp).align(Alignment.Center), tint = t.text,
