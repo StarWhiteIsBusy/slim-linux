@@ -29,11 +29,15 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -57,6 +61,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -64,6 +70,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key as kEventKey
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type as kEventType
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -74,11 +87,14 @@ import androidx.compose.ui.util.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -521,10 +537,70 @@ fun ReaderScreen(
     }
 
     val readerTap = rememberUpdatedState(::handleTap)
+    val readerFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(showSettings, showToc, previewImageUrl, verifyTarget) {
+        if (!showSettings && !showToc && previewImageUrl == null && verifyTarget == null) {
+            runCatching { readerFocusRequester.requestFocus() }
+        }
+    }
     Box(
         Modifier
             .fillMaxSize()
             .background(theme.bg)
+            .focusRequester(readerFocusRequester)
+            .focusable()
+            .onPreviewKeyEvent { ev ->
+                if (ev.kEventType != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                if (showSettings || showToc || previewImageUrl != null || verifyTarget != null) {
+                    return@onPreviewKeyEvent false
+                }
+                val ctrl = ev.isCtrlPressed
+                when (ev.kEventKey) {
+                    Key.Spacebar -> {
+                        showBar = !showBar
+                        true
+                    }
+                    Key.DirectionLeft -> {
+                        if (ctrl) {
+                            if (index > 0) switchChapter(index - 1)
+                        } else if (mode != PAGE_MODE_SCROLL) {
+                            val p = pagerState
+                            if (p != null) {
+                                if (p.currentPage > 0) {
+                                    scope.launch { runCatching { p.animateScrollToPage(p.currentPage - 1) } }
+                                } else if (index > 0) {
+                                    switchChapter(index - 1)
+                                }
+                            }
+                        } else {
+                            scope.launch {
+                                runCatching { scrollState.animateScrollTo((scrollState.value - 420).coerceAtLeast(0)) }
+                            }
+                        }
+                        true
+                    }
+                    Key.DirectionRight -> {
+                        if (ctrl) {
+                            if (index < currentChapters.lastIndex) switchChapter(index + 1)
+                        } else if (mode != PAGE_MODE_SCROLL) {
+                            val p = pagerState
+                            if (p != null) {
+                                if (p.currentPage < pageCount - 1) {
+                                    scope.launch { runCatching { p.animateScrollToPage(p.currentPage + 1) } }
+                                } else if (index < currentChapters.lastIndex) {
+                                    switchChapter(index + 1)
+                                }
+                            }
+                        } else {
+                            scope.launch {
+                                runCatching { scrollState.animateScrollTo((scrollState.value + 420).coerceAtMost(scrollState.maxValue)) }
+                            }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
             .pointerInput(Unit) {
                 detectTapGestures(onTap = { offset -> readerTap.value(offset.x, size.width) })
             }
@@ -858,15 +934,21 @@ fun ReaderScreen(
                     }) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回", tint = theme.text)
                     }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            currentBook.name, color = theme.text, style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            "${index + 1} / ${currentChapters.size}",
-                            color = theme.text.copy(alpha = 0.6f), fontSize = 11.sp,
-                        )
+                    HoverShortcutBox(
+                        tooltip = "显示 / 隐藏工具栏 · 空格",
+                        theme = theme,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Column(Modifier.fillMaxWidth()) {
+                            Text(
+                                currentBook.name, color = theme.text, style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${index + 1} / ${currentChapters.size}",
+                                color = theme.text.copy(alpha = 0.6f), fontSize = 11.sp,
+                            )
+                        }
                     }
                     IconButton(onClick = { showToc = true }) {
                         Icon(Icons.Rounded.FormatListBulleted, "目录", tint = theme.text)
@@ -897,36 +979,42 @@ fun ReaderScreen(
                 ) {
                     if (prefs.isPaged && pageCount > 1) {
                         val shownPage = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = bottomSliderHPad, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                        HoverShortcutBox(
+                            tooltip = "翻页 · ← 上一页 / → 下一页",
+                            theme = theme,
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                "${shownPage + 1} / $pageCount",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = theme.text.copy(alpha = 0.75f),
-                                modifier = Modifier.width(58.dp),
-                            )
-                            AdaptiveSlider(
-                                value = shownPage.toFloat(),
-                                onValueChange = {
-                                    // 拖动期间只更新轻量状态，避免每个触摸事件都驱动 Pager 重组和布局。
-                                    sliderPage = it.roundToInt().coerceIn(0, pageCount - 1)
-                                },
-                                onValueChangeFinished = {
-                                    val target = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
-                                    sliderPage = null
-                                    val pager = pagerState
-                                    scope.launch { pager?.scrollToPage(target) }
-                                },
-                                vibrateOnSteps = true,
-                                valueRange = 0f..(pageCount - 1).toFloat(),
-                                steps = (pageCount - 2).coerceAtLeast(0),
-                                modifier = Modifier.weight(1f),
-                            )
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = bottomSliderHPad, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "${shownPage + 1} / $pageCount",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = theme.text.copy(alpha = 0.75f),
+                                    modifier = Modifier.width(58.dp),
+                                )
+                                AdaptiveSlider(
+                                    value = shownPage.toFloat(),
+                                    onValueChange = {
+                                        // 拖动期间只更新轻量状态，避免每个触摸事件都驱动 Pager 重组和布局。
+                                        sliderPage = it.roundToInt().coerceIn(0, pageCount - 1)
+                                    },
+                                    onValueChangeFinished = {
+                                        val target = (sliderPage ?: currentPage).coerceIn(0, pageCount - 1)
+                                        sliderPage = null
+                                        val pager = pagerState
+                                        scope.launch { pager?.scrollToPage(target) }
+                                    },
+                                    vibrateOnSteps = true,
+                                    valueRange = 0f..(pageCount - 1).toFloat(),
+                                    steps = (pageCount - 2).coerceAtLeast(0),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                     Row(
@@ -936,7 +1024,7 @@ fun ReaderScreen(
                         horizontalArrangement = Arrangement.SpaceEvenly,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        BarAction("上一章", Icons.AutoMirrored.Rounded.KeyboardArrowLeft, theme, index > 0) {
+                        BarAction("上一章", Icons.AutoMirrored.Rounded.KeyboardArrowLeft, theme, index > 0, tooltip = "上一章 · Ctrl + ←") {
                             switchChapter(index - 1)
                         }
                         BarAction("目录", Icons.Rounded.FormatListBulleted, theme, true) { showToc = true }
@@ -945,7 +1033,7 @@ fun ReaderScreen(
                             startTtsForCurrentChapter()
                         }
                         BarAction("设置", Icons.Rounded.TextFields, theme, true) { showSettings = true }
-                        BarAction("下一章", Icons.AutoMirrored.Rounded.KeyboardArrowRight, theme, index < currentChapters.size - 1) {
+                        BarAction("下一章", Icons.AutoMirrored.Rounded.KeyboardArrowRight, theme, index < currentChapters.size - 1, tooltip = "下一章 · Ctrl + →") {
                             switchChapter(index + 1)
                         }
                     }
@@ -1539,10 +1627,30 @@ fun ReaderScreen(
     // ── 设置面板 ──
     if (showSettings) {
         val isMd2 = LocalMd2Mode.current
+        val settingsScrollState = rememberScrollState()
+        val settingsMaxHeight = (LocalConfiguration.current.screenHeightDp * 0.78f).dp.coerceAtLeast(260.dp)
         AdaptiveModalBottomSheet(onDismissRequest = { showSettings = false }) {
             Column(
                 Modifier
-                    .verticalScroll(rememberScrollState())
+                    .fillMaxWidth()
+                    .heightIn(max = settingsMaxHeight)
+                    .pointerInput(settingsScrollState) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                if (event.type == PointerEventType.Scroll) {
+                                    val dy = event.changes.firstOrNull()?.scrollDelta?.y ?: 0f
+                                    if (dy != 0f) {
+                                        scope.launch {
+                                            runCatching { settingsScrollState.scrollBy(dy * 64f) }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .verticalScroll(settingsScrollState)
                     .padding(horizontal = 22.dp)
                     .padding(top = if (isMd2) 18.dp else 0.dp, bottom = 30.dp)
             ) {
@@ -1969,27 +2077,79 @@ private fun FootNav(index: Int, total: Int, theme: ReaderTheme, onPrev: () -> Un
 }
 
 @Composable
+private fun HoverShortcutBox(
+    tooltip: String?,
+    theme: ReaderTheme,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+    var showTip by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isHovered, tooltip) {
+        if (isHovered && !tooltip.isNullOrBlank()) {
+            delay(1000L)
+            showTip = true
+        } else {
+            showTip = false
+        }
+    }
+
+    Box(
+        modifier = modifier.hoverable(interactionSource),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+        if (showTip && !tooltip.isNullOrBlank()) {
+            Popup(
+                alignment = Alignment.TopCenter,
+                offset = IntOffset(0, -40),
+                properties = PopupProperties(focusable = false),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color(0xE6222222),
+                    shadowElevation = 4.dp,
+                ) {
+                    Text(
+                        text = tooltip,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun BarAction(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     theme: ReaderTheme,
     enabled: Boolean,
+    tooltip: String? = null,
     onClick: () -> Unit,
 ) {
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .clip(adaptiveShape(8.dp, 2.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-    ) {
-        Icon(
-            icon, label,
-            tint = theme.text.copy(alpha = if (enabled) 0.9f else 0.3f),
-            modifier = Modifier.size(22.dp),
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(label, fontSize = 10.sp, color = theme.text.copy(alpha = if (enabled) 0.7f else 0.3f))
+    HoverShortcutBox(tooltip = tooltip, theme = theme) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .clip(adaptiveShape(8.dp, 2.dp))
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                icon, label,
+                tint = theme.text.copy(alpha = if (enabled) 0.9f else 0.3f),
+                modifier = Modifier.size(22.dp),
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(label, fontSize = 10.sp, color = theme.text.copy(alpha = if (enabled) 0.7f else 0.3f))
+        }
     }
 }
 
