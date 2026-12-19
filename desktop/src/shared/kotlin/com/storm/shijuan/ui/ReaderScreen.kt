@@ -563,11 +563,11 @@ fun ReaderScreen(
                     Key.DirectionLeft -> {
                         if (ctrl) {
                             if (index > 0) switchChapter(index - 1)
-                        } else if (mode != PAGE_MODE_SCROLL) {
+                        } else if (prefs.isPaged) {
                             val p = pagerState
                             if (p != null) {
-                                if (p.currentPage > 0) {
-                                    scope.launch { runCatching { p.animateScrollToPage(p.currentPage - 1) } }
+                                if (p.settledPage > 0) {
+                                    scope.launch { runCatching { p.animateScrollToPage(p.settledPage - 1) } }
                                 } else if (index > 0) {
                                     switchChapter(index - 1)
                                 }
@@ -582,11 +582,11 @@ fun ReaderScreen(
                     Key.DirectionRight -> {
                         if (ctrl) {
                             if (index < currentChapters.lastIndex) switchChapter(index + 1)
-                        } else if (mode != PAGE_MODE_SCROLL) {
+                        } else if (prefs.isPaged) {
                             val p = pagerState
                             if (p != null) {
-                                if (p.currentPage < pageCount - 1) {
-                                    scope.launch { runCatching { p.animateScrollToPage(p.currentPage + 1) } }
+                                if (p.settledPage < pageCount - 1) {
+                                    scope.launch { runCatching { p.animateScrollToPage(p.settledPage + 1) } }
                                 } else if (index < currentChapters.lastIndex) {
                                     switchChapter(index + 1)
                                 }
