@@ -747,6 +747,10 @@ class Store(val context: Context) {
                 set.remove("esjzone")
                 changed = true
             }
+            if (!sp.getBoolean("zlib_desktop_disabled_v1", false)) {
+                set.remove("zlib")
+                changed = true
+            }
             if (changed) {
                 sp.edit()
                     .putString("enabled_sources_v6", JSONArray(set.toList()).toString())
@@ -754,6 +758,7 @@ class Store(val context: Context) {
                     .putBoolean("shuqi_default_enabled_v1", true)
                     .putBoolean("qqreading_default_enabled_v1", true)
                     .putBoolean("esjzone_default_disabled_v1", true)
+                    .putBoolean("zlib_desktop_disabled_v1", true)
                     .apply()
             }
             set.toSet()
